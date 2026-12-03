@@ -108,6 +108,8 @@ func (e *GameEngine) generateTreasure(roomNum int, treasureLevel int, player *Pl
 		dropChance = 60
 	}
 
+	//dropChance = 100 // TEMP: chest testing
+
 	itemRoll := rand.Intn(100)
 
 	if itemRoll >= dropChance {
@@ -131,6 +133,8 @@ func (e *GameEngine) generateTreasure(roomNum int, treasureLevel int, player *Pl
 	// ------------------------------------------------------------
 
 	roll := rand.Intn(100)
+
+	//roll := 50 // TEMP: force chest drop
 
 	switch {
 	case roll < 20:
@@ -641,12 +645,7 @@ func (e *GameEngine) maybeEnchantWeapon(item *gameworld.RoomItem, treasureLevel 
 		trait = fmt.Sprintf("SHOCKING_%d", power*5)
 	}
 
-	// Safety check: don't attach a trait that isn't defined.
-	if e.traits[trait] == nil {
-		return
-	}
-
-	item.Traits = append(item.Traits, trait)
+	e.addItemTrait(&item.Traits, &item.TraitExpirations, trait, 0)
 
 }
 
@@ -699,7 +698,7 @@ func (e *GameEngine) maybeEnchantArmor(item *gameworld.RoomItem, treasureLevel i
 		return
 	}
 
-	item.Traits = append(item.Traits, trait)
+	e.addItemTrait(&item.Traits, &item.TraitExpirations, trait, 0)
 }
 
 func rollWeaponMagicPower(maxPower int) int {

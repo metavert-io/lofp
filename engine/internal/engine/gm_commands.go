@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/metavert-io/lofp/internal/gameworld"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -197,8 +198,263 @@ func (e *GameEngine) processGMCommand(ctx context.Context, player *Player, verb 
 		return e.gmTitle(ctx, player, args, rawInput)
 	case "@VERB", "@VERBS":
 		return e.gmVerbs()
+	case "@LISTTRAITS":
+		return e.gmListTraits(args)
+	case "@EXAMINETRAIT":
+		return e.gmExamineTrait(args)
+	//case "@TRAITS":
+	//	return e.gmTraits(player, args)
+	case "@ADDTRAIT":
+		return e.gmAddTrait(ctx, player, args)
+	case "@REMOVETRAIT":
+		return e.gmRemoveTrait(ctx, player, args)
 	default:
 		return &CommandResult{Messages: []string{fmt.Sprintf("Unknown GM command: %s", strings.ToLower(verb))}}
+	}
+}
+
+func (e *GameEngine) gmFindTraitItem(
+	player *Player,
+	target string,
+) (*InventoryItem, *gameworld.RoomItem) {
+
+	target, skip := parseOrdinal(
+		strings.ToLower(strings.TrimSpace(target)),
+	)
+
+	matches := func(arch, adj1, adj2, adj3 int) bool {
+		def := e.items[arch]
+		if def == nil {
+			return false
+		}
+
+		name := e.getItemNounName(def)
+
+		if !matchesTarget(name, target, e.getAdjName(adj1)) &&
+			!matchesTarget(name, target, e.getAdjName(adj2)) &&
+			!matchesTarget(name, target, e.getAdjName(adj3)) {
+			return false
+		}
+
+		if skip > 0 {
+			skip--
+			return false
+		}
+
+		return true
+	}
+
+	// Room items first, just like EXAMINE.
+	if room := e.rooms[player.RoomNumber]; room != nil {
+		for i := range room.Items {
+			ri := &room.Items[i]
+
+			if ri.IsPut {
+				continue
+			}
+
+			if matches(ri.Archetype, ri.Adj1, ri.Adj2, ri.Adj3) {
+				return nil, ri
+			}
+		}
+	}
+
+	for i := range player.Inventory {
+		ii := &player.Inventory[i]
+
+		if matches(ii.Archetype, ii.Adj1, ii.Adj2, ii.Adj3) {
+			return ii, nil
+		}
+	}
+
+	for i := range player.Worn {
+		ii := &player.Worn[i]
+
+		if matches(ii.Archetype, ii.Adj1, ii.Adj2, ii.Adj3) {
+			return ii, nil
+		}
+	}
+
+	for _, ii := range []*InventoryItem{
+		player.Wielded,
+		player.Offhand,
+	} {
+		if ii != nil &&
+			matches(ii.Archetype, ii.Adj1, ii.Adj2, ii.Adj3) {
+			return ii, nil
+		}
+	}
+
+	return nil, nil
+}
+
+func (e *GameEngine) gmAddTrait(
+	ctx context.Context,
+	player *Player,
+	args []string,
+) *CommandResult {
+
+	if len(args) < 3 {
+		return &CommandResult{
+			Messages: []string{
+				"Usage: @addtrait <item> <trait> <minutes>",
+			},
+		}
+	}
+
+	minutes, err := strconv.Atoi(args[len(args)-1])
+	if err != nil || minutes < 0 {
+		return &CommandResult{
+			Messages: []string{"Invalid duration. Use 0 for permanent."},
+		}
+	}
+
+	trait := strings.ToUpper(args[len(args)-2])
+	if e.traits[trait] == nil {
+		return &CommandResult{
+			Messages: []string{"Unknown trait: " + trait},
+		}
+	}
+
+	target := strings.Join(args[:len(args)-2], " ")
+	ii, ri := e.gmFindTraitItem(player, target)
+
+	if ii == nil && ri == nil {
+		return &CommandResult{
+			Messages: []string{"You don't see that item here."},
+		}
+	}
+
+	duration := time.Duration(minutes) * time.Minute
+
+	var traits *[]string
+	var expirations *map[string]time.Time
+
+	if ii != nil {
+		traits = &ii.Traits
+		expirations = &ii.TraitExpirations
+	} else {
+		traits = &ri.Traits
+		expirations = &ri.TraitExpirations
+	}
+
+	for _, existing := range *traits {
+		if existing == trait {
+			return &CommandResult{
+				Messages: []string{"Item already has trait: " + trait},
+			}
+		}
+	}
+
+	e.addItemTrait(traits, expirations, trait, duration)
+
+	if ii != nil {
+		ii.Identified = true
+
+		adj := e.traitAdjective(trait)
+		if adj > 0 {
+			addItemAdjective(ii, adj)
+		}
+
+		e.SavePlayer(ctx, player)
+	} else {
+		ri.Identified = true
+
+		adj := e.traitAdjective(trait)
+		if adj > 0 {
+			if ri.Adj1 != adj && ri.Adj2 != adj && ri.Adj3 != adj {
+				if ri.Adj1 == 0 {
+					ri.Adj1 = adj
+				} else if ri.Adj2 == 0 {
+					ri.Adj2 = adj
+				} else if ri.Adj3 == 0 {
+					ri.Adj3 = adj
+				}
+			}
+		}
+	}
+
+	status := "permanent"
+	if minutes > 0 {
+		status = fmt.Sprintf("%d minutes", minutes)
+	}
+
+	return &CommandResult{
+		Messages: []string{
+			fmt.Sprintf("Added %s to %s (%s).", trait, target, status),
+		},
+	}
+}
+
+func (e *GameEngine) gmRemoveTrait(
+	ctx context.Context,
+	player *Player,
+	args []string,
+) *CommandResult {
+
+	if len(args) < 2 {
+		return &CommandResult{
+			Messages: []string{
+				"Usage: @removetrait <item> <trait>",
+			},
+		}
+	}
+
+	trait := strings.ToUpper(args[len(args)-1])
+	target := strings.Join(args[:len(args)-1], " ")
+
+	ii, ri := e.gmFindTraitItem(player, target)
+
+	if ii == nil && ri == nil {
+		return &CommandResult{
+			Messages: []string{"You don't see that item here."},
+		}
+	}
+
+	var traits *[]string
+	var expirations *map[string]time.Time
+	var adj1, adj2, adj3 *int
+
+	if ii != nil {
+		traits = &ii.Traits
+		expirations = &ii.TraitExpirations
+		adj1, adj2, adj3 = &ii.Adj1, &ii.Adj2, &ii.Adj3
+	} else {
+		traits = &ri.Traits
+		expirations = &ri.TraitExpirations
+		adj1, adj2, adj3 = &ri.Adj1, &ri.Adj2, &ri.Adj3
+	}
+
+	found := false
+
+	for _, existing := range *traits {
+		if existing == trait {
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		return &CommandResult{
+			Messages: []string{"Item does not have instance trait: " + trait},
+		}
+	}
+
+	e.removeItemTrait(
+		traits,
+		expirations,
+		trait,
+		adj1, adj2, adj3,
+	)
+
+	if ii != nil {
+		e.SavePlayer(ctx, player)
+	}
+
+	return &CommandResult{
+		Messages: []string{
+			fmt.Sprintf("Removed %s from %s.", trait, target),
+		},
 	}
 }
 
@@ -270,7 +526,148 @@ func (e *GameEngine) gmHelp() *CommandResult {
 		"@entry <text>          - Set custom room entry message",
 		"@exit <text>           - Set custom room exit message",
 		"@verb                  - List ALL game verbs with parameters",
+		"@listtraits [power]              - List available traits",
+		"@examinetrait <traitname> - Examine trait definition",
+		"@traits <item>                  - View item traits",
+		"@addtrait <item> <trait> <mins>  - Add trait (0=permanent)",
+		"@removetrait <item> <trait>      - Remove item trait",
 	}}
+}
+
+func (e *GameEngine) gmExamineTrait(args []string) *CommandResult {
+	if len(args) != 1 {
+		return &CommandResult{
+			Messages: []string{"Usage: @examinetrait <traitname>"},
+		}
+	}
+
+	name := strings.ToUpper(args[0])
+	trait := e.traits[name]
+
+	if trait == nil {
+		return &CommandResult{
+			Messages: []string{"Unknown trait: " + name},
+		}
+	}
+
+	msgs := []string{
+		"TRAITDEF " + name,
+		fmt.Sprintf("    POWER %d", trait.Power),
+	}
+
+	var printBlock func(gameworld.ScriptBlock, int)
+
+	printBlock = func(block gameworld.ScriptBlock, depth int) {
+		indent := strings.Repeat("    ", depth)
+
+		msgs = append(msgs, indent+strings.TrimSpace(
+			block.Type+" "+strings.Join(block.Args, " "),
+		))
+
+		printStatements := func(
+			statements []gameworld.ScriptStatement,
+			actions []gameworld.ScriptAction,
+			children []gameworld.ScriptBlock,
+		) {
+			printAction := func(action gameworld.ScriptAction) {
+				msgs = append(msgs, indent+"    "+strings.TrimSpace(
+					action.Command+" "+strings.Join(action.Args, " "),
+				))
+			}
+
+			if len(statements) > 0 {
+				for _, stmt := range statements {
+					if stmt.Action != nil {
+						printAction(*stmt.Action)
+					} else if stmt.Block != nil {
+						printBlock(*stmt.Block, depth+1)
+					}
+				}
+			} else {
+				for _, action := range actions {
+					printAction(action)
+				}
+
+				for _, child := range children {
+					printBlock(child, depth+1)
+				}
+			}
+		}
+
+		printStatements(
+			block.Statements,
+			block.Actions,
+			block.Children,
+		)
+
+		if len(block.ElseStatements) > 0 ||
+			len(block.ElseActions) > 0 ||
+			len(block.ElseChildren) > 0 {
+
+			msgs = append(msgs, indent+"ELSE")
+
+			printStatements(
+				block.ElseStatements,
+				block.ElseActions,
+				block.ElseChildren,
+			)
+		}
+
+		if strings.HasPrefix(block.Type, "IF") {
+			msgs = append(msgs, indent+"ENDIF")
+		}
+	}
+
+	for _, block := range trait.Scripts {
+		printBlock(block, 1)
+	}
+
+	msgs = append(msgs, "ENDTRAIT")
+
+	return &CommandResult{Messages: msgs}
+}
+
+func (e *GameEngine) gmListTraits(args []string) *CommandResult {
+	minPower := 0
+
+	if len(args) > 0 {
+		var err error
+		minPower, err = strconv.Atoi(args[0])
+
+		if err != nil || minPower < 0 {
+			return &CommandResult{
+				Messages: []string{"Usage: @listtraits [minimum power]"},
+			}
+		}
+	}
+
+	var names []string
+
+	for name, trait := range e.traits {
+		if trait != nil && trait.Power >= minPower {
+			names = append(names, name)
+		}
+	}
+
+	sort.Strings(names)
+
+	msgs := []string{
+		fmt.Sprintf("=== Traits (POWER >= %d) ===", minPower),
+	}
+
+	for _, name := range names {
+		msgs = append(msgs, fmt.Sprintf(
+			"%-30s Power: %d",
+			name,
+			e.traits[name].Power,
+		))
+	}
+
+	msgs = append(msgs, fmt.Sprintf(
+		"Total traits: %d", len(names),
+	))
+
+	return &CommandResult{Messages: msgs}
 }
 
 func (e *GameEngine) gmGo(ctx context.Context, player *Player, args []string) *CommandResult {

@@ -95,7 +95,7 @@ func ParseConfig(configPath string) (*ParseResult, error) {
 		case "SCRIPT":
 			scriptFile := resolveFileCaseInsensitive(filepath.Join(dir, fields[1]))
 
-			fmt.Printf("CONFIG SCRIPT: %s -> %s\n", fields[1], scriptFile)
+			//fmt.Printf("CONFIG SCRIPT: %s -> %s\n", fields[1], scriptFile)
 
 			if err := parseScriptFile(scriptFile, result); err != nil {
 				fmt.Printf("Warning: could not parse %s: %v\n", fields[1], err)

@@ -129,68 +129,6 @@ func (e *GameEngine) RunPreverbScripts(
 	if room != nil {
 		for _, block := range room.Scripts {
 
-			// Execute macros called by this room.
-			if block.Type == "ACTION" {
-				for _, action := range block.Actions {
-					if !strings.EqualFold(action.Command, "CALL") ||
-						len(action.Args) == 0 {
-						continue
-					}
-
-					macroNum, err := strconv.Atoi(action.Args[0])
-					if err != nil {
-						continue
-					}
-
-					macro := e.Macros[macroNum]
-					if macro == nil {
-						continue
-					}
-
-					if player.GMTrace {
-						sc.Messages = append(sc.Messages,
-							fmt.Sprintf(
-								"[TRACE] Macro %d: %d blocks, CONCENTRATE=%v",
-								macroNum,
-								len(macro.Scripts),
-								func() bool {
-									for _, b := range macro.Scripts {
-										if scriptTreeContainsEvent(b, "IFPREVERB", verb, refStr) {
-											return true
-										}
-									}
-									return false
-								}(),
-							),
-						)
-					}
-
-					if player.GMTrace && macroNum == 33 {
-						for i, block := range macro.Scripts {
-							sc.Messages = append(sc.Messages,
-								fmt.Sprintf(
-									"[TRACE] Macro 33 block %d: Type=%s Args=%v Children=%d Actions=%d",
-									i,
-									block.Type,
-									block.Args,
-									len(block.Children),
-									len(block.Actions),
-								),
-							)
-						}
-					}
-
-					for _, macroBlock := range macro.Scripts {
-						sc.execEventTree(
-							macroBlock,
-							"IFPREVERB",
-							verb,
-							refStr,
-						)
-					}
-				}
-			}
-
 			// TOUCH-style event.
 			if ri != nil && isTouchVerb(verb) {
 				sc.execEventTree(
@@ -209,6 +147,7 @@ func (e *GameEngine) RunPreverbScripts(
 				refStr,
 			)
 		}
+
 	}
 
 	if player.GMTrace && def != nil {
@@ -303,6 +242,44 @@ func (e *GameEngine) RunPreverbScripts(
 	sc.flushRemoteRoomMessages()
 
 	return sc
+}
+
+func (e *GameEngine) resolveMacros(scripts []gameworld.ScriptBlock) []*gameworld.ScriptMacro {
+	var macros []*gameworld.ScriptMacro
+
+	for _, block := range scripts {
+		if block.Type != "ACTION" {
+			continue
+		}
+
+		for _, action := range block.Actions {
+			if !strings.EqualFold(action.Command, "CALL") ||
+				len(action.Args) == 0 {
+				continue
+			}
+
+			macroNum, err := strconv.Atoi(action.Args[0])
+			if err != nil {
+				continue
+			}
+
+			if macro := e.Macros[macroNum]; macro != nil {
+				macros = append(macros, macro)
+			}
+		}
+	}
+
+	return macros
+}
+
+func (e *GameEngine) resolveAllMacros() {
+	for _, room := range e.rooms {
+		room.ResolvedMacros = e.resolveMacros(room.Scripts)
+	}
+
+	for _, def := range e.items {
+		def.ResolvedMacros = e.resolveMacros(def.Scripts)
+	}
 }
 
 // RunVerbScripts executes IFVERB blocks for a specific verb and item.
@@ -1990,7 +1967,7 @@ func (sc *ScriptContext) getVar(name string) int {
 		if sc.Player.Skills == nil {
 			return 0
 		}
-		return sc.Player.Skills[idx]
+		return sc.Player.EffectiveSkill(idx)
 	}
 	// EXIT variables
 	if strings.HasPrefix(name, "EXIT") {

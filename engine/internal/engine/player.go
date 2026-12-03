@@ -136,6 +136,7 @@ type Player struct {
 	TelepathyActive bool          `bson:"telepathyActive,omitempty" json:"telepathyActive,omitempty"`
 	TelepathyExpiry time.Time     `bson:"telepathyExpiry,omitempty" json:"telepathyExpiry,omitempty"`
 	Emotional       bool          `bson:"emotional,omitempty" json:"emotional,omitempty"`
+	Targets         []int         `json:"-"`
 
 	// Temporary spell/stat modifiers
 	ActiveStatEffects []StatEffect `bson:"activeStatEffects,omitempty" json:"activeStatEffects,omitempty"`
@@ -248,20 +249,21 @@ type Player struct {
 
 // InventoryItem is an instance of an item held by a player.
 type InventoryItem struct {
-	Archetype  int             `bson:"archetype" json:"archetype"`
-	Adj1       int             `bson:"adj1,omitempty" json:"adj1,omitempty"`
-	Adj2       int             `bson:"adj2,omitempty" json:"adj2,omitempty"`
-	Adj3       int             `bson:"adj3,omitempty" json:"adj3,omitempty"`
-	Val1       int             `bson:"val1,omitempty" json:"val1,omitempty"`
-	Val2       int             `bson:"val2,omitempty" json:"val2,omitempty"`
-	Val3       int             `bson:"val3,omitempty" json:"val3,omitempty"`
-	Val4       int             `bson:"val4,omitempty" json:"val4,omitempty"`
-	Val5       int             `bson:"val5,omitempty" json:"val5,omitempty"`
-	State      string          `bson:"state,omitempty" json:"state,omitempty"`
-	WornSlot   string          `bson:"wornSlot,omitempty" json:"wornSlot,omitempty"`
-	Contents   []InventoryItem `bson:"contents,omitempty" json:"contents,omitempty"`
-	Traits     []string        `bson:"traits,omitempty" json:"traits,omitempty"`
-	Identified bool            `bson:"identified,omitempty" json:"identified,omitempty"`
+	Archetype        int                  `bson:"archetype" json:"archetype"`
+	Adj1             int                  `bson:"adj1,omitempty" json:"adj1,omitempty"`
+	Adj2             int                  `bson:"adj2,omitempty" json:"adj2,omitempty"`
+	Adj3             int                  `bson:"adj3,omitempty" json:"adj3,omitempty"`
+	Val1             int                  `bson:"val1,omitempty" json:"val1,omitempty"`
+	Val2             int                  `bson:"val2,omitempty" json:"val2,omitempty"`
+	Val3             int                  `bson:"val3,omitempty" json:"val3,omitempty"`
+	Val4             int                  `bson:"val4,omitempty" json:"val4,omitempty"`
+	Val5             int                  `bson:"val5,omitempty" json:"val5,omitempty"`
+	State            string               `bson:"state,omitempty" json:"state,omitempty"`
+	WornSlot         string               `bson:"wornSlot,omitempty" json:"wornSlot,omitempty"`
+	Contents         []InventoryItem      `bson:"contents,omitempty" json:"contents,omitempty"`
+	Traits           []string             `bson:"traits,omitempty" json:"traits,omitempty"`
+	TraitExpirations map[string]time.Time `bson:"trait_expirations,omitempty" json:"trait_expirations,omitempty"`
+	Identified       bool                 `bson:"identified,omitempty" json:"identified,omitempty"`
 }
 
 // FullName returns the player's display name.
@@ -418,6 +420,21 @@ func (p *Player) EffectiveStat(stat StatID) int {
 	return value
 }
 
+func (p *Player) EffectiveSkill(skillID int) int {
+	skill := p.Skills[skillID]
+
+	switch skillID {
+	case 33: // Stealth
+		for _, effect := range p.ActiveStatEffects {
+			if effect.Stat == StealthBuff {
+				skill += effect.Modifier
+			}
+		}
+	}
+
+	return skill
+}
+
 func formatEffectiveStat(player *Player, stat StatID, base int) string {
 	effective := player.EffectiveStat(stat)
 
@@ -552,4 +569,5 @@ func (p *Player) ResetRoomVars() {
 	p.Flag2 = 0
 	p.Flag3 = 0
 	p.Flag4 = 0
+	p.Targets = nil
 }

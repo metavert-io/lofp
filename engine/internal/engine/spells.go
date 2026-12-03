@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -13,22 +14,24 @@ import (
 
 // SpellDef defines a spell in the game.
 type SpellDef struct {
-	ID       int
-	Name     string
-	School   string
-	Level    int
-	ManaCost int
-	CastTime int    // seconds
-	Effect   string // "damage", "heal", "defense", "buff", "utility"
-	DmgMin   int
-	DmgMax   int
-	HealMin  int
-	HealMax  int
-	DefBonus int
-	DmgType  string        // "heat", "cold", "electric", "crushing", ""
-	Duration time.Duration // seconds; 0 = instant/permanent
-	Family   string        // "", "agility", "strength", "armor", etc.
-	Ticks    int           `bson:"ticks,omitempty" json:"ticks,omitempty"` // number of ticks for periodic effects
+	ID         int
+	Name       string
+	School     string
+	Level      int
+	ManaCost   int
+	CastTime   int    // seconds
+	Effect     string // "damage", "heal", "defense", "buff", "utility"
+	DmgMin     int
+	DmgMax     int
+	HealMin    int
+	HealMax    int
+	DefBonus   int
+	DmgType    string        // "heat", "cold", "electric", "crushing", ""
+	Duration   time.Duration // seconds; 0 = instant/permanent
+	Family     string        // "", "agility", "strength", "armor", etc.
+	Ticks      int           `bson:"ticks,omitempty" json:"ticks,omitempty"` // number of ticks for periodic effects
+	MaxTargets int
+	Trait      string
 
 	StatusType StatID
 	StatusMsg  string
@@ -40,46 +43,46 @@ var spellRegistry []SpellDef
 func init() {
 	// Conjuration (100-144)
 	conj := []SpellDef{
-		{ID: 100, Name: "Flame Bolt", School: "Conjuration", Level: 1, ManaCost: 3, CastTime: 3, Effect: "damage", DmgMin: 3, DmgMax: 12, DmgType: "heat"},
-		{ID: 101, Name: "Force Blade", School: "Conjuration", Level: 3, ManaCost: 5, CastTime: 3, Effect: "damage", DmgMin: 5, DmgMax: 18, DmgType: "force", StatusMsg: "Air coalesces from %s's hand and slams at %s with incredible force!"},
-		{ID: 102, Name: "Mystic Armor", School: "Conjuration", Level: 5, ManaCost: 8, CastTime: 3, Effect: "defense", DefBonus: 20, Duration: 30 * time.Minute, Family: "armor", StatusType: DefensiveBuff},
-		{ID: 103, Name: "Lightning Bolt", School: "Conjuration", Level: 7, ManaCost: 10, CastTime: 3, Effect: "damage", DmgMin: 8, DmgMax: 30, DmgType: "electric"},
-		{ID: 105, Name: "Globe of Protection", School: "Conjuration", Level: 15, ManaCost: 20, CastTime: 3, Effect: "defense", DefBonus: 50, Duration: 90 * time.Minute, Family: "armor", StatusType: DefensiveBuff},
+		{ID: 100, Name: "Flame Bolt", School: "Conjuration", Level: 1, ManaCost: 3, CastTime: 3, Effect: "damage", DmgMin: 3, DmgMax: 12, DmgType: "heat", StatusMsg: "{caster} [hurl,hurls] a flaming bolt at {target}!"},
+		{ID: 101, Name: "Force Blade", School: "Conjuration", Level: 3, ManaCost: 5, CastTime: 3, Effect: "damage", DmgMin: 5, DmgMax: 18, DmgType: "force", StatusMsg: "{caster} [unleash,unleashes] a powerful blast of air from [your,their] hand, striking {target} with incredible force!"},
+		{ID: 102, Name: "Mystic Armor", School: "Conjuration", Level: 5, ManaCost: 8, CastTime: 3, Effect: "defense", DefBonus: 20, Duration: 30 * time.Minute, Family: "armor", StatusType: DefensiveBuff, StatusMsg: "A glowing outline of armor appears around {target}."},
+		{ID: 103, Name: "Lightning Bolt", School: "Conjuration", Level: 7, ManaCost: 10, CastTime: 3, Effect: "damage", DmgMin: 8, DmgMax: 30, DmgType: "electric", StatusMsg: "{caster} [hurl,hurls] a bolt of lightning at {target}!"},
+		{ID: 105, Name: "Globe of Protection", School: "Conjuration", Level: 15, ManaCost: 20, CastTime: 3, Effect: "defense", DefBonus: 50, Duration: 90 * time.Minute, Family: "armor", StatusType: DefensiveBuff, StatusMsg: "A brilliant prismatic globe encircles {target}."},
 		{ID: 106, Name: "Summon Fire Elemental", School: "Conjuration", Level: 12, ManaCost: 25, CastTime: 5, Effect: "summon"},
 		{ID: 107, Name: "Summon Air Elemental", School: "Conjuration", Level: 12, ManaCost: 25, CastTime: 5, Effect: "summon"},
 		{ID: 108, Name: "Summon Water Elemental", School: "Conjuration", Level: 12, ManaCost: 25, CastTime: 5, Effect: "summon"},
 		{ID: 109, Name: "Summon Gargoyle", School: "Conjuration", Level: 16, ManaCost: 30, CastTime: 5, Effect: "summon"},
-		{ID: 112, Name: "Call Meteor", School: "Conjuration", Level: 20, ManaCost: 30, CastTime: 4, Effect: "damage", DmgMin: 25, DmgMax: 60, DmgType: "heat"},
-		{ID: 113, Name: "Light", School: "Conjuration", Level: 1, ManaCost: 2, CastTime: 2, Effect: "buff", Family: "light", Duration: 30 * time.Minute, StatusType: LightBuff, StatusMsg: "A soft light surrounds you."},
+		{ID: 112, Name: "Call Meteor", School: "Conjuration", Level: 20, ManaCost: 30, CastTime: 4, Effect: "damage", DmgMin: 25, DmgMax: 60, DmgType: "heat", StatusMsg: "{caster} [point,points] to the sky. A moment later, a meteor screeches from the heavens and hammers {target}!"},
+		{ID: 113, Name: "Light", School: "Conjuration", Level: 1, ManaCost: 2, CastTime: 2, Effect: "buff", Family: "light", Duration: 30 * time.Minute, StatusType: LightBuff, StatusMsg: "A soft light surrounds {target}."},
 		{ID: 114, Name: "Mystic Key", School: "Conjuration", Level: 2, ManaCost: 10, CastTime: 5, Effect: "utility"},
-		{ID: 115, Name: "Shockwave", School: "Conjuration", Level: 4, ManaCost: 6, CastTime: 3, Effect: "damage", DmgMin: 4, DmgMax: 15, DmgType: "crushing"},
-		{ID: 116, Name: "Thunder Call", School: "Conjuration", Level: 21, ManaCost: 28, CastTime: 4, Effect: "damage", DmgMin: 20, DmgMax: 50, DmgType: "electric"},
-		{ID: 117, Name: "Call Fire", School: "Conjuration", Level: 8, ManaCost: 12, CastTime: 3, Effect: "damage", DmgMin: 10, DmgMax: 25, DmgType: "heat"},
-		{ID: 118, Name: "Flaming Sphere", School: "Conjuration", Level: 13, ManaCost: 18, CastTime: 3, Effect: "damage", DmgMin: 15, DmgMax: 40, DmgType: "heat"},
-		{ID: 119, Name: "Ice Bolt", School: "Conjuration", Level: 3, ManaCost: 5, CastTime: 3, Effect: "damage", DmgMin: 4, DmgMax: 16, DmgType: "cold"},
-		{ID: 120, Name: "Frost Ray", School: "Conjuration", Level: 6, ManaCost: 8, CastTime: 3, Effect: "damage", DmgMin: 7, DmgMax: 22, DmgType: "cold"},
-		{ID: 121, Name: "Freezing Sphere", School: "Conjuration", Level: 9, ManaCost: 14, CastTime: 3, Effect: "damage", DmgMin: 10, DmgMax: 30, DmgType: "cold"},
+		{ID: 115, Name: "Shockwave", School: "Conjuration", Level: 4, ManaCost: 6, CastTime: 3, Effect: "damage", DmgMin: 4, DmgMax: 15, DmgType: "crushing", StatusMsg: "{caster} [unleash,unleashes] a powerful surge of electricity that slams into {target}!"},
+		{ID: 116, Name: "Thunder Call", School: "Conjuration", Level: 21, ManaCost: 28, CastTime: 4, Effect: "damage", DmgMin: 20, DmgMax: 50, DmgType: "force", StatusMsg: "{caster} [beckon,beckons] to the sky. The storm clouds overhead shudder in response, and then a streak of lightning is unleashed from above that strikes {target} down amidst a peal of deafening thunder."},
+		{ID: 117, Name: "Call Fire", School: "Conjuration", Level: 8, ManaCost: 12, CastTime: 3, Effect: "damage", DmgMin: 10, DmgMax: 25, DmgType: "heat", StatusMsg: "{caster} [call,calls] upon the elemental forces of fire, engulfing {target} in a roaring column of flame!"},
+		{ID: 118, Name: "Flaming Sphere", School: "Conjuration", Level: 13, ManaCost: 18, CastTime: 3, Effect: "damage", DmgMin: 15, DmgMax: 40, DmgType: "heat", StatusMsg: "{caster} [shape,shapes] a flaming sphere from the ether and [hurl,hurls] it at {target}!"},
+		{ID: 119, Name: "Ice Bolt", School: "Conjuration", Level: 3, ManaCost: 5, CastTime: 3, Effect: "damage", DmgMin: 4, DmgMax: 16, DmgType: "cold", StatusMsg: "{caster} [shape,shapes] a jagged shard of ice from the ether and [hurl,hurls] it at {target}!"},
+		{ID: 120, Name: "Frost Ray", School: "Conjuration", Level: 6, ManaCost: 8, CastTime: 3, Effect: "damage", DmgMin: 7, DmgMax: 22, DmgType: "cold", StatusMsg: "{caster} [extend,extends] a hand and [unleash,unleashes] a shimmering ray of bitter cold at {target}!"},
+		{ID: 121, Name: "Freezing Sphere", School: "Conjuration", Level: 9, ManaCost: 14, CastTime: 3, Effect: "damage", DmgMin: 10, DmgMax: 30, DmgType: "cold", StatusMsg: "{caster} [form,forms] a freezing sphere from the air and [hurl,hurls] it at {target}!"},
 		{ID: 122, Name: "Summon Familiar", School: "Conjuration", Level: 2, ManaCost: 10, CastTime: 5, Effect: "summon"},
 		{ID: 123, Name: "Summon Earth Elemental", School: "Conjuration", Level: 12, ManaCost: 25, CastTime: 5, Effect: "summon"},
 		{ID: 124, Name: "Inferno Glyph", School: "Conjuration", Level: 20, ManaCost: 25, CastTime: 4, Effect: "damage", DmgMin: 20, DmgMax: 55, DmgType: "heat"},
 		{ID: 125, Name: "Thunder Glyph", School: "Conjuration", Level: 10, ManaCost: 15, CastTime: 3, Effect: "damage", DmgMin: 12, DmgMax: 30, DmgType: "electric"},
 		{ID: 126, Name: "Ice Glyph", School: "Conjuration", Level: 15, ManaCost: 20, CastTime: 3, Effect: "damage", DmgMin: 15, DmgMax: 40, DmgType: "cold"},
-		{ID: 127, Name: "Web", School: "Conjuration", Level: 10, ManaCost: 12, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, DefBonus: -25, StatusMsg: "Thick strands of sticky webbing cover %s!", StatusType: RestrainedEffect},
-		{ID: 130, Name: "Mass Protection", School: "Conjuration", Level: 23, ManaCost: 30, CastTime: 4, Effect: "defense", DefBonus: 25, Duration: 45 * time.Minute, Family: "armor"},
-		{ID: 131, Name: "Flaming Arrows", School: "Conjuration", Level: 18, ManaCost: 22, CastTime: 3, Effect: "damage", DmgMin: 15, DmgMax: 35, DmgType: "heat"},
-		{ID: 132, Name: "Chain Lightning", School: "Conjuration", Level: 23, ManaCost: 28, CastTime: 4, Effect: "damage", DmgMin: 20, DmgMax: 50, DmgType: "electric"},
-		{ID: 133, Name: "Globe of Protection II", School: "Conjuration", Level: 30, ManaCost: 40, CastTime: 4, Effect: "defense", DefBonus: 100, Duration: 90 * time.Minute, Family: "armor"},
+		{ID: 127, Name: "Web", School: "Conjuration", Level: 10, ManaCost: 12, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, DefBonus: -25, StatusMsg: "Thick strands of sticky webbing covers {target}!", StatusType: RestrainedEffect},
+		{ID: 130, Name: "Mass Protection", School: "Conjuration", Level: 23, ManaCost: 30, CastTime: 4, Effect: "defense", DefBonus: 25, Duration: 45 * time.Minute, Family: "armor", StatusMsg: "A large white sphere of light encircles {target}."},
+		{ID: 131, Name: "Flaming Arrows", School: "Conjuration", Level: 18, ManaCost: 22, CastTime: 3, Effect: "damage", MaxTargets: 4, DmgMin: 15, DmgMax: 35, DmgType: "heat", StatusMsg: "{caster} [conjure,conjures] a flaming arrow and [send,sends] it streaking toward {target}!"},
+		{ID: 132, Name: "Chain Lightning", School: "Conjuration", Level: 23, ManaCost: 28, CastTime: 4, Effect: "damage", MaxTargets: 4, DmgMin: 20, DmgMax: 50, DmgType: "electric", StatusMsg: "A bolt of lightning jumps to {target}!"},
+		{ID: 133, Name: "Globe of Protection II", School: "Conjuration", Level: 30, ManaCost: 40, CastTime: 4, Effect: "defense", DefBonus: 100, Duration: 90 * time.Minute, Family: "armor", StatusMsg: "A brilliant prismatic globe encircles {target}."},
 		{ID: 134, Name: "Siryx's Terrible Tentacles", School: "Conjuration", Level: 25, ManaCost: 35, CastTime: 4, Effect: "damage", DmgMin: 20, DmgMax: 55, DmgType: "crushing"},
-		{ID: 135, Name: "Storm Blade", School: "Conjuration", Level: 24, ManaCost: 30, CastTime: 3, Effect: "buff"},
-		{ID: 136, Name: "Inferno Blade", School: "Conjuration", Level: 19, ManaCost: 25, CastTime: 3, Effect: "buff"},
-		{ID: 137, Name: "Winter Blade", School: "Conjuration", Level: 22, ManaCost: 28, CastTime: 3, Effect: "buff"},
-		{ID: 138, Name: "Energy Maelstrom", School: "Conjuration", Level: 31, ManaCost: 45, CastTime: 5, Effect: "damage", DmgMin: 30, DmgMax: 75, DmgType: "electric"},
+		{ID: 135, Name: "Storm Blade", School: "Conjuration", Trait: "Storm_Blade", Level: 24, ManaCost: 30, CastTime: 3, Effect: "enchant", Duration: 2800 * time.Minute, Family: "enchant", StatusMsg: "Electrical energy crackles around %s for a moment and then subsides."},
+		{ID: 136, Name: "Inferno Blade", School: "Conjuration", Trait: "Inferno_Blade", Level: 19, ManaCost: 25, CastTime: 3, Effect: "enchant", Duration: 2800 * time.Minute, Family: "enchant", StatusMsg: "Infernal flames dance along the blade of %s for a moment and then fade."},
+		{ID: 137, Name: "Winter Blade", School: "Conjuration", Trait: "Winter_Blade", Level: 22, ManaCost: 28, CastTime: 3, Effect: "enchant", Duration: 2800 * time.Minute, Family: "enchant", StatusMsg: "A crystalline aura forms around %s for a moment and then dissipates."},
+		{ID: 138, Name: "Energy Maelstrom", School: "Conjuration", Level: 31, ManaCost: 45, CastTime: 5, Effect: "damage", DmgMin: 30, DmgMax: 75, DmgType: "electric", StatusType: EnergyMaelstromEffect, StatusMsg: "A swirling vortex of black mists and crackling energy arises!"},
 		{ID: 141, Name: "Pyrotechnics", School: "Conjuration", Level: 17, ManaCost: 20, CastTime: 3, Effect: "damage", DmgMin: 12, DmgMax: 35, DmgType: "heat"},
 	}
 	// Enchantment (200-250)
 	ench := []SpellDef{
-		{ID: 200, Name: "Fear", School: "Enchantment", Level: 1, ManaCost: 3, CastTime: 3, Effect: "debuff", Duration: 5 * time.Second, Ticks: 5, StatusMsg: "%s is overcome with fear!", StatusType: FearEffect},
-		{ID: 201, Name: "Charm", School: "Enchantment", Level: 3, ManaCost: 8, CastTime: 3, Effect: "debuff", Duration: 5 * time.Second, StatusType: CharmEffect, Ticks: 5, StatusMsg: "%s gets a friendly look."},
+		{ID: 200, Name: "Fear", School: "Enchantment", Level: 1, ManaCost: 3, CastTime: 3, Effect: "debuff", Duration: 5 * time.Second, Ticks: 5, StatusMsg: "{target} [is,are] overcome with fear!", StatusType: FearEffect},
+		{ID: 201, Name: "Charm", School: "Enchantment", Level: 3, ManaCost: 8, CastTime: 3, Effect: "debuff", Duration: 5 * time.Second, StatusType: CharmEffect, Ticks: 5, StatusMsg: "{target} [get,gets] a friendly look."},
 		{ID: 202, Name: "Enchantment I", School: "Enchantment", Level: 5, ManaCost: 10, CastTime: 4, Effect: "buff", Duration: 45 * time.Minute, Family: "enchantment"},
 		{ID: 207, Name: "Strength I", School: "Enchantment", Level: 4, ManaCost: 6, CastTime: 3, Effect: "buff", DefBonus: 10, Duration: 30 * time.Minute, Family: "strength", StatusType: StatStrength},
 		{ID: 208, Name: "Strength II", School: "Enchantment", Level: 8, ManaCost: 10, CastTime: 3, Effect: "buff", DefBonus: 20, Duration: 45 * time.Minute, Family: "strength", StatusType: StatStrength},
@@ -88,10 +91,10 @@ func init() {
 		{ID: 211, Name: "Slow", School: "Enchantment", Level: 5, ManaCost: 8, CastTime: 3, Effect: "utility", Duration: 60 * time.Minute, Family: "slow"},
 		{ID: 216, Name: "Slumber I", School: "Enchantment", Level: 2, ManaCost: 4, CastTime: 3, Effect: "utility"},
 		{ID: 219, Name: "Silence", School: "Enchantment", Level: 7, ManaCost: 10, CastTime: 3, Effect: "utility"},
-		{ID: 220, Name: "Dancing Blade", School: "Enchantment", Level: 1, ManaCost: 3, CastTime: 3, Effect: "damage", DmgMin: 1, DmgMax: 8, DmgType: "slashing", StatusMsg: "An animate blade leaps forth from %s's hand and slashes at %s with expert skill!"},
-		{ID: 221, Name: "Dancing Sword", School: "Enchantment", Level: 6, ManaCost: 8, CastTime: 3, Effect: "damage", DmgMin: 1, DmgMax: 13, DmgType: "slashing", StatusMsg: "An animate sword leaps forth from %s's hand and slashes at %s with expert skill!"},
+		{ID: 220, Name: "Dancing Blade", School: "Enchantment", Level: 1, ManaCost: 3, CastTime: 3, Effect: "damage", DmgMin: 1, DmgMax: 8, DmgType: "slashing", StatusMsg: "An animated blade leaps from [your,{caster}'s] hand and slashes at {target} with expert skill!"},
+		{ID: 221, Name: "Dancing Sword", School: "Enchantment", Level: 6, ManaCost: 8, CastTime: 3, Effect: "damage", DmgMin: 1, DmgMax: 13, DmgType: "slashing", StatusMsg: "An animate sword leaps forth from [your,{caster}'s] hand and slashes at {target} with expert skill!"},
 		{ID: 224, Name: "Fly", School: "Enchantment", Level: 11, ManaCost: 15, CastTime: 3, Effect: "buff", Duration: 45 * time.Minute},
-		{ID: 225, Name: "Invisibility", School: "Enchantment", Level: 14, ManaCost: 18, CastTime: 3, Effect: "buff", Duration: 35 * time.Minute, StatusType: InvisibilityEffect, StatusMsg: "%s fades from view."},
+		{ID: 225, Name: "Invisibility", School: "Enchantment", Level: 14, ManaCost: 18, CastTime: 3, Effect: "buff", Duration: 35 * time.Minute, StatusType: InvisibilityEffect, StatusMsg: "{target} [fade,fades] from view."},
 		{ID: 228, Name: "Identify", School: "Enchantment", Level: 7, ManaCost: 5, CastTime: 3, Effect: "utility"},
 		{ID: 229, Name: "Wizard's Armor", School: "Enchantment", Level: 9, ManaCost: 12, CastTime: 3, Effect: "defense", DefBonus: 15, Duration: 45 * time.Minute},
 		{ID: 234, Name: "Spell Shield", School: "Enchantment", Level: 13, ManaCost: 15, CastTime: 3, Effect: "defense", DefBonus: 25, Duration: 45 * time.Minute},
@@ -99,9 +102,9 @@ func init() {
 	}
 	// Necromancy (301-356)
 	necro := []SpellDef{
-		{ID: 301, Name: "Turn Undead I", School: "Necromancy", Level: 2, ManaCost: 4, CastTime: 3, Effect: "damage", DmgMin: 3, DmgMax: 8, DmgType: "undead", Duration: 30 * time.Second, StatusMsg: "%s is overcome with fear!"},
-		{ID: 302, Name: "Turn Undead II", School: "Necromancy", Level: 8, ManaCost: 10, CastTime: 3, Effect: "damage", DmgMin: 6, DmgMax: 15, DmgType: "undead", Duration: 30 * time.Second, StatusMsg: "%s is overcome with fear!"},
-		{ID: 304, Name: "Turn Undead III", School: "Necromancy", Level: 16, ManaCost: 22, CastTime: 3, Effect: "damage", DmgMin: 10, DmgMax: 25, DmgType: "undead", Duration: 30 * time.Second, StatusMsg: "%s is overcome with fear!"},
+		{ID: 301, Name: "Turn Undead I", School: "Necromancy", Level: 2, ManaCost: 4, CastTime: 3, Effect: "damage", DmgMin: 3, DmgMax: 8, DmgType: "undead", Duration: 30 * time.Second, StatusMsg: "{target} [is,are] overcome with fear!"},
+		{ID: 302, Name: "Turn Undead II", School: "Necromancy", Level: 8, ManaCost: 10, CastTime: 3, Effect: "damage", DmgMin: 6, DmgMax: 15, DmgType: "undead", Duration: 30 * time.Second, StatusMsg: "{target} [is,are] overcome with fear!"},
+		{ID: 304, Name: "Turn Undead III", School: "Necromancy", Level: 16, ManaCost: 22, CastTime: 3, Effect: "damage", DmgMin: 10, DmgMax: 25, DmgType: "undead", Duration: 30 * time.Second, StatusMsg: "{target} [is,are] overcome with fear!"},
 		{ID: 313, Name: "Body Destruction I", School: "Necromancy", Level: 1, ManaCost: 3, CastTime: 3, Effect: "damage", DmgMin: 3, DmgMax: 10, DmgType: ""},
 		{ID: 314, Name: "Body Destruction II", School: "Necromancy", Level: 5, ManaCost: 7, CastTime: 3, Effect: "damage", DmgMin: 6, DmgMax: 20, DmgType: ""},
 		{ID: 315, Name: "Body Destruction III", School: "Necromancy", Level: 10, ManaCost: 14, CastTime: 3, Effect: "damage", DmgMin: 12, DmgMax: 35, DmgType: ""},
@@ -131,29 +134,30 @@ func init() {
 		{ID: 405, Name: "See Hidden", School: "General", Level: 3, ManaCost: 5, CastTime: 3, Effect: "utility"},
 		{ID: 406, Name: "Dispel Invisibility", School: "General", Level: 8, ManaCost: 10, CastTime: 3, Effect: "utility"},
 		{ID: 407, Name: "Analyze Ore", School: "General", Level: 3, ManaCost: 4, CastTime: 3, Effect: "utility"},
-		{ID: 303, Name: "Cure Poison", School: "General", Level: 11, ManaCost: 12, CastTime: 3, Effect: "heal", StatusType: RemovePoison, StatusMsg: "A blue light flashes around %d."},
-		{ID: 319, Name: "Cure Disease", School: "General", Level: 12, ManaCost: 16, CastTime: 3, Effect: "heal", StatusType: RemoveDisease, StatusMsg: "A purple light flashes around %d."},
+		{ID: 303, Name: "Cure Poison", School: "General", Level: 11, ManaCost: 12, CastTime: 3, Effect: "heal", StatusType: RemovePoison, StatusMsg: "A blue light flashes around {target}."},
+		{ID: 319, Name: "Cure Disease", School: "General", Level: 12, ManaCost: 16, CastTime: 3, Effect: "heal", StatusType: RemoveDisease, StatusMsg: "A purple light flashes around {target}."},
 	}
 	// Druidic (500-538)
 	druid := []SpellDef{
-		{ID: 500, Name: "Plant Snare", School: "Druidic", Level: 4, ManaCost: 6, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, DefBonus: -25, StatusMsg: "Plant tendrils shoot up from the ground and ensnare %s!", StatusType: RestrainedEffect},
+		{ID: 500, Name: "Plant Snare", School: "Druidic", Level: 4, ManaCost: 6, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, DefBonus: -25, StatusMsg: "Plant tendrils shoot up from the ground and ensnare {target}!", StatusType: RestrainedEffect},
+		{ID: 503, Name: "Call Lightning", School: "Druidic", Level: 17, ManaCost: 28, CastTime: 4, Effect: "damage", DmgMin: 20, DmgMax: 50, DmgType: "electric", StatusMsg: "{caster} [beckon,beckons] to the sky. The storm clouds overhead shudder in response, and then a streak of lightning is unleashed from above that strikes {target} down amidst a peal of deafening thunder."},
 		{ID: 504, Name: "Call Animal", School: "Druidic", Level: 1, ManaCost: 5, CastTime: 5, Effect: "summon"},
 		{ID: 505, Name: "Freedom", School: "Druidic", Level: 9, ManaCost: 12, CastTime: 3, Effect: "utility"},
-		{ID: 506, Name: "Resist Weather", School: "Druidic", Level: 3, ManaCost: 6, CastTime: 3, Effect: "buff", Duration: 45 * time.Minute, Family: "weather", StatusType: ResistWeatherEffect, StatusMsg: "Wind circles you in a sudden spiral, carrying the scent of earth and rain before fading into stillness."},
-		{ID: 507, Name: "Heat Shield", School: "Druidic", Level: 7, ManaCost: 10, CastTime: 3, Effect: "buff", DefBonus: 50, Duration: 45 * time.Minute, Family: "heat shield", StatusType: ColdResistance, StatusMsg: "A translucent blue sphere surrounds you."},
-		{ID: 508, Name: "Cold Shield", School: "Druidic", Level: 6, ManaCost: 8, CastTime: 3, Effect: "buff", DefBonus: 50, Duration: 45 * time.Minute, Family: "cold shield", StatusType: HeatResistance, StatusMsg: "A translucent red sphere surrounds you."},
-		{ID: 511, Name: "Carapace", School: "Druidic", Level: 8, ManaCost: 10, CastTime: 3, Effect: "defense", DefBonus: 20, Duration: 45 * time.Minute},
+		{ID: 506, Name: "Resist Weather", School: "Druidic", Level: 3, ManaCost: 6, CastTime: 3, Effect: "buff", Duration: 45 * time.Minute, Family: "weather", StatusType: ResistWeatherEffect, StatusMsg: "Wind circles {target} in a sudden spiral, carrying the scent of earth and rain before fading into stillness."},
+		{ID: 507, Name: "Heat Shield", School: "Druidic", Level: 7, ManaCost: 10, CastTime: 3, Effect: "buff", DefBonus: 50, Duration: 45 * time.Minute, Family: "shield buff", StatusType: ColdResistance, StatusMsg: "A translucent blue sphere surrounds {target}."},
+		{ID: 508, Name: "Cold Shield", School: "Druidic", Level: 6, ManaCost: 8, CastTime: 3, Effect: "buff", DefBonus: 50, Duration: 45 * time.Minute, Family: "shield buff", StatusType: HeatResistance, StatusMsg: "A translucent red sphere surrounds {target}."},
+		{ID: 511, Name: "Carapace", School: "Druidic", Level: 8, ManaCost: 10, CastTime: 3, Effect: "defense", Family: "armor", DefBonus: 20, Duration: 45 * time.Minute, StatusType: DefensiveBuff, StatusMsg: "A thick, hardened carapace forms over {target}, providing a protective layer of natural armor."},
 		{ID: 512, Name: "True Aim", School: "Druidic", Level: 15, ManaCost: 18, CastTime: 3, Effect: "buff"},
 		{ID: 513, Name: "Agility I", School: "Druidic", Level: 4, ManaCost: 6, CastTime: 3, Effect: "buff", DefBonus: 10, Duration: 30 * time.Minute, Family: "agility", StatusType: StatAgility},
 		{ID: 514, Name: "Agility II", School: "Druidic", Level: 11, ManaCost: 12, CastTime: 3, Effect: "buff", DefBonus: 20, Duration: 45 * time.Minute, Family: "agility", StatusType: StatAgility},
 		{ID: 515, Name: "Agility III", School: "Druidic", Level: 16, ManaCost: 20, CastTime: 3, Effect: "buff", DefBonus: 30, Duration: 60 * time.Minute, Family: "agility", StatusType: StatAgility},
-		{ID: 517, Name: "Sticks to Snake", School: "Druidic", Level: 5, ManaCost: 8, CastTime: 5, Effect: "summon", StatusMsg: "You call upon the power of nature to transform a stick into a snake!"},
-		{ID: 518, Name: "Claw Growth", School: "Druidic", Level: 2, ManaCost: 4, CastTime: 3, Effect: "buff", DefBonus: 4, Duration: 90 * time.Minute, Family: "clawgrowth", StatusType: ClawGrowth, StatusMsg: "%s gestures and a claws sprout from thehands!"},
+		{ID: 517, Name: "Sticks to Snake", School: "Druidic", Level: 5, ManaCost: 8, CastTime: 5, Effect: "summon", StatusMsg: "{caster} [call,calls] upon the power of nature to transform a stick into a snake!"},
+		{ID: 518, Name: "Claw Growth", School: "Druidic", Level: 2, ManaCost: 4, CastTime: 3, Effect: "buff", DefBonus: 4, Duration: 90 * time.Minute, Family: "clawgrowth", StatusType: ClawGrowth, StatusMsg: "The claws of the elder wolf manifest upon {target}!"},
 		{ID: 519, Name: "Sunray", School: "Druidic", Level: 13, ManaCost: 18, CastTime: 3, Effect: "damage", DmgMin: 12, DmgMax: 35, DmgType: "heat"},
-		{ID: 520, Name: "Night Vision", School: "Druidic", Level: 1, ManaCost: 2, CastTime: 2, Effect: "buff", Duration: 45 * time.Minute, Family: "nightvision", StatusType: NightVisionBuff, StatusMsg: "Your eyes adjust to the darkness."},
-		{ID: 521, Name: "Camouflage", School: "Druidic", Level: 7, ManaCost: 8, CastTime: 3, Effect: "buff", Duration: 45 * time.Minute},
-		{ID: 523, Name: "Earth Spike", School: "Druidic", Level: 5, ManaCost: 7, CastTime: 3, Effect: "damage", DmgMin: 5, DmgMax: 18, DmgType: "crushing", StatusMsg: "%s gestures and a jagged spike of earth erupts beneath %s, impaling it!"},
-		{ID: 524, Name: "Earth Wave", School: "Druidic", Level: 12, ManaCost: 16, CastTime: 3, Effect: "damage", DmgMin: 10, DmgMax: 30, DmgType: "crushing", StatusMsg: "The ground shakes violently as a wave of earth crashes down on %s!"},
+		{ID: 520, Name: "Night Vision", School: "Druidic", Level: 1, ManaCost: 2, CastTime: 2, Effect: "buff", Duration: 45 * time.Minute, Family: "nightvision", StatusType: NightVisionBuff, StatusMsg: "[Your,{caster}'s] eyes adjust to the darkness."},
+		{ID: 521, Name: "Camouflage", School: "Druidic", Level: 7, ManaCost: 8, CastTime: 3, Effect: "buff", DefBonus: 10, Duration: 45 * time.Minute, StatusMsg: "The colors and textures of the surrounding terrain ripple across {target}, blending them into the environment.", StatusType: StealthBuff},
+		{ID: 523, Name: "Earth Spike", School: "Druidic", Level: 5, ManaCost: 7, CastTime: 3, Effect: "damage", DmgMin: 5, DmgMax: 18, DmgType: "crushing", StatusMsg: "{caster} [gesture,gestures], and a jagged spike of earth erupts beneath {target}, impaling them!"},
+		{ID: 524, Name: "Earth Wave", School: "Druidic", Level: 12, ManaCost: 16, CastTime: 3, Effect: "damage", DmgMin: 10, DmgMax: 30, DmgType: "crushing", StatusMsg: "The ground shakes violently as a wave of earth crashes down on {target}!"},
 	}
 
 	spellRegistry = append(spellRegistry, conj...)
@@ -823,13 +827,25 @@ func (e *GameEngine) doCastSpell(ctx context.Context, player *Player, args []str
 
 	switch spell.Effect {
 
+	case "enchant":
+		return e.castEnchant(player, spell, args, true)
+
 	case "damage":
-		result = e.castDamageSpell(
-			player,
-			spell,
-			args,
-			spectacularSuccess,
-		)
+		if spell.MaxTargets > 1 {
+			result = e.castMultiTargetDamageSpell(
+				player,
+				spell,
+				args,
+				spectacularSuccess,
+			)
+		} else {
+			result = e.castDamageSpell(
+				player,
+				spell,
+				args,
+				spectacularSuccess,
+			)
+		}
 
 	case "heal":
 		result = e.castHealSpell(
@@ -908,6 +924,91 @@ func (e *GameEngine) doCastSpell(ctx context.Context, player *Player, args []str
 	player.RoundTimeExpiry = time.Now().Add(time.Duration(castTime) * time.Second)
 
 	e.SavePlayer(ctx, player)
+
+	return result
+}
+
+func (e *GameEngine) castMultiTargetDamageSpell(player *Player, spell *SpellDef, args []string, spectacular bool) *CommandResult {
+
+	if e.monsterMgr == nil {
+		return e.castDamageSpell(player, spell, args, spectacular)
+	}
+
+	selectedTargets := e.getValidTargets(player)
+
+	// Resolve the primary target.
+	primaryID := -1
+
+	if len(args) > 0 {
+		inst, _ := e.findMonsterInRoom(
+			player, strings.Join(args, " "),
+		)
+
+		if inst != nil {
+			primaryID = inst.ID
+		}
+
+	} else if player.CombatTarget != nil &&
+		player.CombatTarget.IsMonster {
+
+		primaryID = player.CombatTarget.MonsterID
+	}
+
+	if primaryID == -1 {
+		return e.castDamageSpell(player, spell, args, spectacular)
+	}
+
+	// Validate the primary target.
+	primaryFound := false
+
+	for _, inst := range e.monsterMgr.MonstersInRoom(player.RoomNumber) {
+
+		if inst.ID == primaryID &&
+			inst.Alive &&
+			!inst.HasStatEffect(InvisibilityEffect) {
+
+			primaryFound = true
+			break
+		}
+	}
+
+	if !primaryFound {
+		return e.castDamageSpell(player, spell, args, spectacular)
+	}
+
+	// Fire at the primary target.
+	result := e.castDamageSpell(
+		player, spell, args, spectacular, primaryID,
+	)
+
+	targetsHit := 1
+
+	// Fire at additional selected targets.
+	for _, id := range selectedTargets {
+
+		if targetsHit >= spell.MaxTargets {
+			break
+		}
+
+		// Never hit the primary target twice.
+		if id == primaryID {
+			continue
+		}
+
+		hit := e.castDamageSpell(
+			player, spell, nil, spectacular, id,
+		)
+
+		result.Messages = append(
+			result.Messages, hit.Messages...,
+		)
+
+		result.RoomBroadcast = append(
+			result.RoomBroadcast, hit.RoomBroadcast...,
+		)
+
+		targetsHit++
+	}
 
 	return result
 }
@@ -1247,6 +1348,7 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 	}
 
 	targetName := strings.Join(args, " ")
+	casterName := e.playerDisplayName(player)
 
 	// ---------------------------------------------------------
 	// MONSTER TARGET
@@ -1260,17 +1362,22 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 		article := articleFor(name, def.Unique)
 		displayName := article + name
 
-		duration := spell.Duration
-		duration = e.spellDuration(player, spell, duration)
+		duration := e.spellDuration(player, spell, spell.Duration)
 
-		// Determine which monster immunity applies to this status.
+		// Determine which monster immunity applies.
 		switch spell.StatusType {
 
 		case RestrainedEffect:
-			duration = durationByImmunity(duration, monsterImmunity(def, gameworld.ImmunityEnsnare))
+			duration = durationByImmunity(
+				duration,
+				monsterImmunity(def, gameworld.ImmunityEnsnare),
+			)
 
 		case FearEffect:
-			duration = durationByImmunity(duration, monsterImmunity(def, gameworld.ImmunityNervousSystem))
+			duration = durationByImmunity(
+				duration,
+				monsterImmunity(def, gameworld.ImmunityNervousSystem),
+			)
 		}
 
 		// Immune to the effect.
@@ -1297,16 +1404,11 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 			spell.Ticks,
 		)
 
-		// Build the spell-specific message from the definition.
-		statusMsg := spell.StatusMsg
-
-		if strings.Contains(statusMsg, "%s") {
-			statusMsg = fmt.Sprintf(statusMsg, displayName)
-		}
-
 		result := &CommandResult{}
 
+		// Casting announcement.
 		if showCastMessage {
+
 			result.Messages = append(
 				result.Messages,
 				fmt.Sprintf(
@@ -1320,32 +1422,41 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 				result.RoomBroadcast,
 				fmt.Sprintf(
 					"%s gestures at %s and casts %s.",
-					e.playerDisplayName(player),
+					casterName,
 					displayName,
 					spell.Name,
 				),
 			)
 		}
 
-		if statusMsg != "" {
+		// Spell-specific status messages.
+		if spell.StatusMsg != "" {
+
 			result.Messages = append(
 				result.Messages,
-				statusMsg,
+				formatStatusMsg(
+					spell.StatusMsg,
+					"You",
+					displayName,
+					true,
+				),
 			)
 
 			result.RoomBroadcast = append(
 				result.RoomBroadcast,
-				statusMsg,
+				formatStatusMsg(
+					spell.StatusMsg,
+					casterName,
+					displayName,
+					false,
+				),
 			)
 		}
 
 		// Fear causes an immediate flee.
 		if spell.StatusType == FearEffect {
 
-			e.monsterFlee(
-				inst,
-				def,
-			)
+			e.monsterFlee(inst, def)
 
 			if player.CombatTarget != nil &&
 				player.CombatTarget.IsMonster &&
@@ -1363,8 +1474,6 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 	// PLAYER TARGET
 	// ---------------------------------------------------------
 
-	//var target *Player
-
 	target := e.findPlayerInRoom(player, targetName)
 
 	if target != nil {
@@ -1378,23 +1487,31 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 			spell.Ticks,
 		)
 
-		statusMsg := spell.StatusMsg
-
-		if strings.Contains(statusMsg, "%s") {
-			statusMsg = fmt.Sprintf(
-				statusMsg,
-				target.FirstName,
-			)
-		}
-
 		result := &CommandResult{}
 
+		targetDisplayName := e.playerDisplayName(target)
+
+		// The caster sees "you" when targeting themselves.
+		playerTargetName := targetDisplayName
+
+		if target == player {
+			playerTargetName = "you"
+		}
+
+		// Casting announcement.
 		if showCastMessage {
+
+			castTargetName := targetDisplayName
+
+			if target == player {
+				castTargetName = "yourself"
+			}
+
 			result.Messages = append(
 				result.Messages,
 				fmt.Sprintf(
 					"You gesture at %s and cast %s.",
-					e.playerDisplayName(target),
+					castTargetName,
 					spell.Name,
 				),
 			)
@@ -1403,22 +1520,34 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 				result.RoomBroadcast,
 				fmt.Sprintf(
 					"%s gestures at %s and casts %s.",
-					e.playerDisplayName(player),
-					e.playerDisplayName(target),
+					casterName,
+					targetDisplayName,
 					spell.Name,
 				),
 			)
 		}
 
-		if statusMsg != "" {
+		// Spell-specific status messages.
+		if spell.StatusMsg != "" {
+
 			result.Messages = append(
 				result.Messages,
-				statusMsg,
+				formatStatusMsg(
+					spell.StatusMsg,
+					"You",
+					playerTargetName,
+					true,
+				),
 			)
 
 			result.RoomBroadcast = append(
 				result.RoomBroadcast,
-				statusMsg,
+				formatStatusMsg(
+					spell.StatusMsg,
+					casterName,
+					targetDisplayName,
+					false,
+				),
 			)
 		}
 
@@ -1428,6 +1557,291 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 	return &CommandResult{
 		Messages: []string{"You don't see that here."},
 	}
+}
+
+func (e *GameEngine) castEnchant(player *Player, spell *SpellDef, args []string, showCastMessage bool) *CommandResult {
+
+	if len(args) == 0 {
+		return &CommandResult{
+			Messages: []string{"Cast at what?"},
+		}
+	}
+
+	traitName := strings.ToUpper(spell.Trait)
+
+	if traitName == "" || e.traits[traitName] == nil {
+		return &CommandResult{
+			Messages: []string{"Nothing happens."},
+		}
+	}
+
+	// ---------------------------------------------------------
+	// FIND TARGET ITEM
+	// ---------------------------------------------------------
+
+	target := strings.ToLower(strings.Join(args, " "))
+	target = strings.TrimPrefix(target, "on ")
+	target = strings.TrimPrefix(target, "my ")
+	target, skip := parseOrdinal(target)
+
+	var item *InventoryItem
+
+	matches := func(ii *InventoryItem) bool {
+		if ii == nil {
+			return false
+		}
+
+		def := e.items[ii.Archetype]
+		if def == nil {
+			return false
+		}
+
+		name := e.getItemNounName(def)
+
+		if !matchesTarget(name, target, e.getAdjName(ii.Adj1)) &&
+			!matchesTarget(name, target, e.getAdjName(ii.Adj2)) &&
+			!matchesTarget(name, target, e.getAdjName(ii.Adj3)) {
+			return false
+		}
+
+		if skip > 0 {
+			skip--
+			return false
+		}
+
+		return true
+	}
+
+	// Check wielded weapon first.
+	if matches(player.Wielded) {
+		item = player.Wielded
+	}
+
+	// Check inventory.
+	if item == nil {
+		for i := range player.Inventory {
+			if matches(&player.Inventory[i]) {
+				item = &player.Inventory[i]
+				break
+			}
+		}
+	}
+
+	if item == nil {
+		return &CommandResult{
+			Messages: []string{"You don't see that here."},
+		}
+	}
+
+	def := e.items[item.Archetype]
+
+	itemName := e.formatItemName(
+		def,
+		item.Adj1,
+		item.Adj2,
+		item.Adj3,
+	)
+
+	// ---------------------------------------------------------
+	// VALIDATE ITEM TYPE
+	// ---------------------------------------------------------
+
+	switch spell.Family {
+
+	case "blade":
+		switch def.Type {
+		case "SLASH_WEAPON",
+			"PUNCTURE_WEAPON",
+			"TWOHAND_WEAPON",
+			"POLE_WEAPON",
+			"STABTHROWN",
+			"POLETHROWN",
+			"DRAKIN_SLASH",
+			"DRAKIN_POLE",
+			"CRUSH_WEAPON",
+			"DRAKIN_CRUSH",
+			"BOW_WEAPON":
+
+			// Valid weapon.
+		default:
+			return &CommandResult{
+				Messages: []string{
+					"That is not a suitable weapon.",
+				},
+			}
+		}
+	}
+
+	// ---------------------------------------------------------
+	// REMOVE EXPIRED TRAITS
+	// ---------------------------------------------------------
+
+	e.expireItemTraits(
+		&item.Traits,
+		&item.TraitExpirations,
+		&item.Adj1,
+		&item.Adj2,
+		&item.Adj3,
+	)
+
+	// ---------------------------------------------------------
+	// FIND REPLACEABLE ENCHANTMENTS
+	// ---------------------------------------------------------
+
+	replaceable := make(map[string]bool)
+
+	// Recasting the same enchantment refreshes it.
+	replaceable[traitName] = true
+
+	if spell.Family != "" {
+		for _, other := range spellRegistry {
+			if other.Effect == "enchant" &&
+				other.Family == spell.Family &&
+				other.Trait != "" {
+
+				replaceable[strings.ToUpper(other.Trait)] = true
+			}
+		}
+	}
+
+	// ---------------------------------------------------------
+	// CHECK EXISTING MAGIC
+	// ---------------------------------------------------------
+
+	if spell.Family == "enchant" {
+
+		// Check magical properties inherent to the item.
+		if e.itemMagicPower(def, nil) > 0 {
+			return &CommandResult{
+				Messages: []string{
+					"That weapon already has magical properties.",
+				},
+			}
+		}
+
+		// Check instance traits, ignoring enchantments
+		// that this spell will replace.
+		var remainingTraits []string
+
+		for _, name := range item.Traits {
+			if !replaceable[strings.ToUpper(name)] {
+				remainingTraits = append(remainingTraits, name)
+			}
+		}
+
+		tempRI := gameworld.RoomItem{
+			Traits: remainingTraits,
+		}
+
+		if e.itemMagicPower(nil, &tempRI) > 0 {
+			return &CommandResult{
+				Messages: []string{
+					"That weapon already has magical properties.",
+				},
+			}
+		}
+	}
+
+	// ---------------------------------------------------------
+	// REMOVE PREVIOUS ENCHANTMENTS
+	// ---------------------------------------------------------
+
+	for name := range replaceable {
+		e.removeItemTrait(
+			&item.Traits,
+			&item.TraitExpirations,
+			name,
+			&item.Adj1,
+			&item.Adj2,
+			&item.Adj3,
+		)
+	}
+
+	// ---------------------------------------------------------
+	// APPLY NEW ENCHANTMENT
+	// ---------------------------------------------------------
+
+	duration := e.spellDuration(
+		player,
+		spell,
+		spell.Duration,
+	)
+
+	e.addItemTrait(
+		&item.Traits,
+		&item.TraitExpirations,
+		traitName,
+		duration,
+	)
+
+	item.Identified = true
+
+	adj := e.traitAdjective(traitName)
+	if adj > 0 {
+		addItemAdjective(item, adj)
+	}
+
+	// ---------------------------------------------------------
+	// BUILD MESSAGES
+	// ---------------------------------------------------------
+
+	result := &CommandResult{}
+
+	if showCastMessage {
+		result.Messages = append(
+			result.Messages,
+			fmt.Sprintf("You gesture at %s.", itemName),
+		)
+
+		result.RoomBroadcast = append(
+			result.RoomBroadcast,
+			fmt.Sprintf(
+				"%s gestures at %s.",
+				e.playerDisplayName(player),
+				itemName,
+			),
+		)
+	}
+
+	if spell.StatusMsg != "" {
+		msg := strings.ReplaceAll(
+			spell.StatusMsg,
+			"%s",
+			itemName,
+		)
+
+		result.Messages = append(result.Messages, msg)
+		result.RoomBroadcast = append(result.RoomBroadcast, msg)
+	}
+
+	return result
+}
+
+var statusVerbPattern = regexp.MustCompile(`\[([^,\[\]]+),([^,\[\]]+)\]`)
+
+func formatStatusMsg(msg, caster, target string, playerView bool) string {
+	// Select the correct grammatical form.
+	msg = statusVerbPattern.ReplaceAllStringFunc(msg, func(match string) string {
+		parts := strings.SplitN(match[1:len(match)-1], ",", 2)
+
+		if playerView {
+			return strings.TrimSpace(parts[0])
+		}
+
+		return strings.TrimSpace(parts[1])
+	})
+
+	msg = strings.NewReplacer(
+		"{caster}", caster,
+		"{target}", target,
+	).Replace(msg)
+
+	// Capitalize the first character.
+	if len(msg) > 0 {
+		msg = strings.ToUpper(msg[:1]) + msg[1:]
+	}
+
+	return msg
 }
 
 func (e *GameEngine) spellDuration(player *Player, spell *SpellDef, baseDuration time.Duration) time.Duration {
@@ -1518,10 +1932,13 @@ func (e *GameEngine) playerHasSummon(player *Player) bool {
 
 func (e *GameEngine) castStatusSpell(player *Player, spell *SpellDef, args []string, showCastMessage bool) *CommandResult {
 
+	// ---------------------------------------------------------
+	// FIND TARGET
+	// ---------------------------------------------------------
+
 	// Default target is the caster.
 	target := player
 
-	// If arguments were supplied, resolve another player in the room.
 	if len(args) > 0 {
 		targetArgs := args
 
@@ -1546,6 +1963,14 @@ func (e *GameEngine) castStatusSpell(player *Player, spell *SpellDef, args []str
 		}
 	}
 
+	casterName := e.playerDisplayName(player)
+	targetName := e.playerDisplayName(target)
+	selfCast := target == player
+
+	// ---------------------------------------------------------
+	// SPELL DURATION
+	// ---------------------------------------------------------
+
 	duration := spell.Duration
 	if duration == 0 {
 		duration = 30 * time.Minute
@@ -1553,31 +1978,17 @@ func (e *GameEngine) castStatusSpell(player *Player, spell *SpellDef, args []str
 
 	duration = e.spellDuration(player, spell, duration)
 
-	// Check existing effects on the TARGET, not the caster.
-	if !prepareSpellFamilyEffect(target, spell) {
-		if target == player {
-			return &CommandResult{
-				Messages: []string{
-					fmt.Sprintf(
-						"A stronger %s spell is already affecting you.",
-						spell.Family,
-					),
-				},
-			}
-		}
+	// ---------------------------------------------------------
+	// SPELL FAMILY / UPGRADE LOGIC
+	// ---------------------------------------------------------
 
-		return &CommandResult{
-			Messages: []string{
-				fmt.Sprintf(
-					"A stronger %s spell is already affecting %s.",
-					spell.Family,
-					e.playerDisplayName(target),
-				),
-			},
-		}
-	}
+	// Check existing effects on the target, not the caster.
+	prepareSpellFamilyEffect(target, spell)
 
-	// Apply the actual status effect to the target.
+	// ---------------------------------------------------------
+	// APPLY STATUS EFFECT
+	// ---------------------------------------------------------
+
 	target.ApplyStatEffect(
 		spell.ID,
 		EffectSourceSpell,
@@ -1587,47 +1998,57 @@ func (e *GameEngine) castStatusSpell(player *Player, spell *SpellDef, args []str
 		spell.Ticks,
 	)
 
+	//mass protect gets all the joined players
+	if spell.ID == 130 {
+		e.applyMassProtection(player, spell, duration)
+	}
+
 	// Apply any state associated with the status effect.
 	switch spell.StatusType {
+
 	case InvisibilityEffect:
 		target.Invisible = true
 	}
 
-	// Build the spell's status message.
-	statusMsg := spell.StatusMsg
-
-	if strings.Contains(statusMsg, "%d") {
-		statusMsg = fmt.Sprintf(statusMsg, spell.DefBonus)
-	}
-
-	if strings.Contains(statusMsg, "%s") {
-		statusMsg = fmt.Sprintf(statusMsg, e.playerDisplayName(target))
-	}
+	// ---------------------------------------------------------
+	// BUILD MESSAGES
+	// ---------------------------------------------------------
 
 	result := &CommandResult{}
 
-	// Normal player casting.
+	if !selfCast {
+		result.TargetName = targetName
+	}
+
+	// Casting announcement.
 	if showCastMessage {
-		if target == player {
+
+		if selfCast {
+
 			result.Messages = append(
 				result.Messages,
-				fmt.Sprintf("You gesture and cast %s.", spell.Name),
+				fmt.Sprintf(
+					"You gesture and cast %s.",
+					spell.Name,
+				),
 			)
 
 			result.RoomBroadcast = append(
 				result.RoomBroadcast,
 				fmt.Sprintf(
 					"%s gestures and casts %s.",
-					e.playerDisplayName(player),
+					casterName,
 					spell.Name,
 				),
 			)
+
 		} else {
+
 			result.Messages = append(
 				result.Messages,
 				fmt.Sprintf(
 					"You gesture at %s and cast %s.",
-					e.playerDisplayName(target),
+					targetName,
 					spell.Name,
 				),
 			)
@@ -1636,61 +2057,128 @@ func (e *GameEngine) castStatusSpell(player *Player, spell *SpellDef, args []str
 				result.RoomBroadcast,
 				fmt.Sprintf(
 					"%s gestures at %s and casts %s.",
-					e.playerDisplayName(player),
-					e.playerDisplayName(target),
+					casterName,
+					targetName,
+					spell.Name,
+				),
+			)
+
+			result.TargetMsg = append(
+				result.TargetMsg,
+				fmt.Sprintf(
+					"%s gestures at you and casts %s.",
+					casterName,
 					spell.Name,
 				),
 			)
 		}
 	}
 
-	// Effect message is useful whether cast normally or triggered by a script/item.
-	if statusMsg != "" {
+	// ---------------------------------------------------------
+	// SPELL STATUS MESSAGE
+	// ---------------------------------------------------------
+
+	// Effect messages are displayed even when triggered
+	// by a script or item rather than normal casting.
+	if spell.StatusMsg != "" {
+
+		playerTargetName := targetName
+
+		if selfCast {
+			playerTargetName = "you"
+		}
+
+		// Caster's perspective.
 		result.Messages = append(
 			result.Messages,
-			statusMsg,
+			formatStatusMsg(
+				spell.StatusMsg,
+				"You",
+				playerTargetName,
+				true,
+			),
 		)
+
+		// Room's perspective.
+		result.RoomBroadcast = append(
+			result.RoomBroadcast,
+			formatStatusMsg(
+				spell.StatusMsg,
+				casterName,
+				targetName,
+				false,
+			),
+		)
+
+		// Target's perspective, if different from caster.
+		if !selfCast {
+			result.TargetMsg = append(
+				result.TargetMsg,
+				formatStatusMsg(
+					spell.StatusMsg,
+					casterName,
+					"you",
+					false,
+				),
+			)
+		}
 	}
 
 	return result
 }
 
-func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []string, spectacular bool) *CommandResult {
+func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []string, spectacular bool, targetID ...int) *CommandResult {
 
 	// ------------------------------------------------------------
 	// FIND TARGET
 	// ------------------------------------------------------------
 
-	targetName := ""
+	var inst *MonsterInstance
+	var def *gameworld.MonsterDef
 
-	if len(args) > 0 {
-		targetName = strings.Join(args, " ")
-	} else if player.CombatTarget != nil && player.CombatTarget.IsMonster {
+	targetName := strings.Join(args, " ")
+	monsterID := -1
+
+	if len(targetID) > 0 {
+
+		// Explicit instance ID from a multi-target spell.
+		monsterID = targetID[0]
+
+	} else if len(args) == 0 &&
+		player.CombatTarget != nil &&
+		player.CombatTarget.IsMonster {
+
 		// Auto-target current combat target.
-		e.monsterMgr.mu.RLock()
+		monsterID = player.CombatTarget.MonsterID
+	}
 
-		for _, inst := range e.monsterMgr.instances {
-			if inst.ID == player.CombatTarget.MonsterID && inst.Alive {
+	if monsterID >= 0 {
 
-				// An invisible monster cannot be auto-targeted.
-				if inst.HasStatEffect(InvisibilityEffect) {
-					break
+		if e.monsterMgr != nil {
+			monsters := e.monsterMgr.MonstersInRoom(player.RoomNumber)
+
+			for i := range monsters {
+
+				candidate := &monsters[i]
+
+				if candidate.ID != monsterID ||
+					!candidate.Alive ||
+					candidate.HasStatEffect(InvisibilityEffect) {
+					continue
 				}
 
-				def := e.monsters[inst.DefNumber]
-
-				if def != nil {
-					targetName = def.Name
-				}
-
+				inst = candidate
+				def = e.monsters[candidate.DefNumber]
 				break
 			}
 		}
 
-		e.monsterMgr.mu.RUnlock()
-	}
+	} else if targetName != "" {
 
-	if targetName == "" {
+		inst, def = e.findMonsterInRoom(player, targetName)
+
+	} else {
+
 		return &CommandResult{
 			Messages: []string{
 				"Cast at what? Specify a target.",
@@ -1698,20 +2186,59 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 		}
 	}
 
-	inst, def := e.findMonsterInRoom(player, targetName)
+	if inst == nil || def == nil {
 
-	if inst == nil {
+		if targetName == "" {
+			return &CommandResult{
+				Messages: []string{
+					"You don't see your target here.",
+				},
+			}
+		}
+
 		return &CommandResult{
 			Messages: []string{
-				fmt.Sprintf(
-					"You don't see '%s' here.",
-					targetName,
-				),
+				fmt.Sprintf("You don't see '%s' here.", targetName),
 			},
 		}
 	}
 
 	name := FormatMonsterName(def, e.monAdjs)
+	article := "a "
+	displayName := article + name
+	casterName := e.playerDisplayName(player)
+
+	// ------------------------------------------------------------
+	// SPELL-SPECIFIC CASTING RESTRICTIONS
+	// ------------------------------------------------------------
+
+	switch spell.ID {
+
+	case 116, 503: // Thunder Call, Call Lightning
+
+		room := e.rooms[player.RoomNumber]
+
+		if room == nil || !isOutdoorTerrain(room.Terrain) {
+			return &CommandResult{
+				Messages: []string{
+					"You're indoors silly.  Your call to the heavens goes unanswered.",
+				},
+			}
+		}
+
+		weather := e.RegionWeather[room.Region]
+
+		switch weather {
+		case 5, 6, 7, 8, 11, 12, 13, 14:
+			// Weather permits casting.
+		default:
+			return &CommandResult{
+				Messages: []string{
+					"There's no storm in the area.  Your call to the heavens goes unanswered.",
+				},
+			}
+		}
+	}
 
 	// ------------------------------------------------------------
 	// ROLL DAMAGE
@@ -1725,7 +2252,7 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 		dmg = rand.Intn(spell.DmgMax-spell.DmgMin+1) + spell.DmgMin
 	}
 
-	//apply mastery bonus
+	// Apply mastery bonus.
 	dmg = e.applySpellMasteryDamage(player, spell, dmg)
 
 	// ------------------------------------------------------------
@@ -1733,23 +2260,25 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 	// ------------------------------------------------------------
 
 	if def.MagicResist > 0 {
+
 		resistRoll := rand.Intn(100)
 
 		if resistRoll < def.MagicResist {
+
 			return &CommandResult{
 				Messages: []string{
 					fmt.Sprintf(
-						"You gesture and cast %s at a %s, but it resists the spell!",
+						"You gesture and cast %s at %s, but it resists the spell!",
 						spell.Name,
-						name,
+						displayName,
 					),
 				},
 				RoomBroadcast: []string{
 					fmt.Sprintf(
-						"%s casts %s at a %s, but it resists!",
-						e.playerDisplayName(player),
+						"%s casts %s at %s, but it resists!",
+						casterName,
 						spell.Name,
-						name,
+						displayName,
 					),
 				},
 			}
@@ -1761,12 +2290,13 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 	// ------------------------------------------------------------
 
 	if spell.DmgType == "undead" {
+
 		// IMMUNITY 8 is special.
-		//
 		// 0 = not undead-affectable
 		// 1 = extremely powerful undead
 		// 2 = greater undead
 		// 3 = lesser undead
+
 		undeadPower := def.Immunities[gameworld.ImmunityUndead]
 
 		dmg = applyImmunity(dmg, undeadPower)
@@ -1787,20 +2317,21 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 	}
 
 	if dmg <= 0 {
+
 		return &CommandResult{
 			Messages: []string{
 				fmt.Sprintf(
-					"You cast %s at a %s, but it seems unaffected!",
+					"You cast %s at %s, but it seems unaffected!",
 					spell.Name,
-					name,
+					displayName,
 				),
 			},
 			RoomBroadcast: []string{
 				fmt.Sprintf(
-					"%s casts %s at a %s!",
-					e.playerDisplayName(player),
+					"%s casts %s at %s!",
+					casterName,
 					spell.Name,
-					name,
+					displayName,
 				),
 			},
 		}
@@ -1818,21 +2349,28 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 	// SPELL FLAVOR
 	// ------------------------------------------------------------
 
-	article := "a "
+	flavorPlayer := fmt.Sprintf(
+		"You form a bolt of energy and hurl it at %s!",
+		displayName,
+	)
 
-	// Default spell flavor.
-	flavorSelf := fmt.Sprintf(
-		"%s forms a bolt of energy and hurls it at %s%s!",
-		e.playerDisplayName(player),
-		article,
-		name,
+	flavorRoom := fmt.Sprintf(
+		"%s forms a bolt of energy and hurls it at %s!",
+		casterName,
+		displayName,
 	)
 
 	flavorDmg := fmt.Sprintf(
 		"%s %s to %s. [%d Damage]",
 		damageSeverity(dmg),
 		spellDmgNoun(spell.DmgType),
-		randomBodyPart(def.BodyType, def.BodyParts, e.bodyPartDefs, e.bodyTypeDefs, 0).Name,
+		randomBodyPart(
+			def.BodyType,
+			def.BodyParts,
+			e.bodyPartDefs,
+			e.bodyTypeDefs,
+			0,
+		).Name,
 		dmg,
 	)
 
@@ -1840,94 +2378,166 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 	switch spell.DmgType {
 
 	case "slashing":
+
 		flavorDmg = fmt.Sprintf(
 			"%s slash to %s. [%d Damage]",
 			damageSeverity(dmg),
-			randomBodyPart(def.BodyType, def.BodyParts, e.bodyPartDefs, e.bodyTypeDefs, 0).Name,
+			randomBodyPart(
+				def.BodyType,
+				def.BodyParts,
+				e.bodyPartDefs,
+				e.bodyTypeDefs,
+				0,
+			).Name,
 			dmg,
 		)
 
 	case "heat":
-		flavorSelf = fmt.Sprintf(
-			"%s forms a ball of flame and hurls it at %s%s!",
-			e.playerDisplayName(player),
-			article,
-			name,
+
+		flavorPlayer = fmt.Sprintf(
+			"You form a ball of flame and hurl it at %s!",
+			displayName,
+		)
+
+		flavorRoom = fmt.Sprintf(
+			"%s forms a ball of flame and hurls it at %s!",
+			casterName,
+			displayName,
 		)
 
 		flavorDmg = fmt.Sprintf(
 			"%s burn to %s. [%d Damage]",
 			damageSeverity(dmg),
-			randomBodyPart(def.BodyType, def.BodyParts, e.bodyPartDefs, e.bodyTypeDefs, 0).Name,
+			randomBodyPart(
+				def.BodyType,
+				def.BodyParts,
+				e.bodyPartDefs,
+				e.bodyTypeDefs,
+				0,
+			).Name,
 			dmg,
 		)
 
 	case "cold":
-		flavorSelf = fmt.Sprintf(
-			"%s forms a freezing sphere from the air and hurls it at %s%s!",
-			e.playerDisplayName(player),
-			article,
-			name,
+
+		flavorPlayer = fmt.Sprintf(
+			"You form a freezing sphere from the air and hurl it at %s!",
+			displayName,
+		)
+
+		flavorRoom = fmt.Sprintf(
+			"%s forms a freezing sphere from the air and hurls it at %s!",
+			casterName,
+			displayName,
 		)
 
 		flavorDmg = fmt.Sprintf(
 			"%s blast to %s. [%d Damage]",
 			damageSeverity(dmg),
-			randomBodyPart(def.BodyType, def.BodyParts, e.bodyPartDefs, e.bodyTypeDefs, 0).Name,
+			randomBodyPart(
+				def.BodyType,
+				def.BodyParts,
+				e.bodyPartDefs,
+				e.bodyTypeDefs,
+				0,
+			).Name,
 			dmg,
 		)
 
 	case "electric":
-		flavorSelf = fmt.Sprintf(
-			"%s releases a bolt of lightning at %s%s!",
-			e.playerDisplayName(player),
-			article,
-			name,
+
+		flavorPlayer = fmt.Sprintf(
+			"You release a bolt of lightning at %s!",
+			displayName,
+		)
+
+		flavorRoom = fmt.Sprintf(
+			"%s releases a bolt of lightning at %s!",
+			casterName,
+			displayName,
 		)
 
 		flavorDmg = fmt.Sprintf(
 			"%s shock to %s. [%d Damage]",
 			damageSeverity(dmg),
-			randomBodyPart(def.BodyType, def.BodyParts, e.bodyPartDefs, e.bodyTypeDefs, 0).Name,
+			randomBodyPart(
+				def.BodyType,
+				def.BodyParts,
+				e.bodyPartDefs,
+				e.bodyTypeDefs,
+				0,
+			).Name,
 			dmg,
 		)
 
 	case "crushing":
-		flavorSelf = fmt.Sprintf(
-			"%s hurls a force blast at %s%s!",
-			e.playerDisplayName(player),
-			article,
-			name,
+
+		flavorPlayer = fmt.Sprintf(
+			"You hurl a force blast at %s!",
+			displayName,
+		)
+
+		flavorRoom = fmt.Sprintf(
+			"%s hurls a force blast at %s!",
+			casterName,
+			displayName,
 		)
 
 		flavorDmg = fmt.Sprintf(
 			"%s strike to %s. [%d Damage]",
 			damageSeverity(dmg),
-			randomBodyPart(def.BodyType, def.BodyParts, e.bodyPartDefs, e.bodyTypeDefs, 0).Name,
+			randomBodyPart(
+				def.BodyType,
+				def.BodyParts,
+				e.bodyPartDefs,
+				e.bodyTypeDefs,
+				0,
+			).Name,
 			dmg,
 		)
 
 	case "undead":
-		flavorSelf = fmt.Sprintf(
-			"%s directs a surge of necromantic power at %s%s!",
-			e.playerDisplayName(player),
-			article,
-			name,
+
+		flavorPlayer = fmt.Sprintf(
+			"You direct a surge of necromantic power at %s!",
+			displayName,
+		)
+
+		flavorRoom = fmt.Sprintf(
+			"%s directs a surge of necromantic power at %s!",
+			casterName,
+			displayName,
 		)
 
 		flavorDmg = fmt.Sprintf(
 			"%s blast to %s. [%d Damage]",
 			damageSeverity(dmg),
-			randomBodyPart(def.BodyType, def.BodyParts, e.bodyPartDefs, e.bodyTypeDefs, 0).Name,
+			randomBodyPart(
+				def.BodyType,
+				def.BodyParts,
+				e.bodyPartDefs,
+				e.bodyTypeDefs,
+				0,
+			).Name,
 			dmg,
 		)
 	}
 
+	// Override default flavor with the spell's StatusMsg.
 	if spell.StatusMsg != "" {
-		flavorSelf = fmt.Sprintf(
+
+		flavorPlayer = formatStatusMsg(
 			spell.StatusMsg,
-			e.playerDisplayName(player),
-			article+name,
+			"You",
+			displayName,
+			true,
+		)
+
+		flavorRoom = formatStatusMsg(
+			spell.StatusMsg,
+			casterName,
+			displayName,
+			false,
 		)
 	}
 
@@ -1940,9 +2550,6 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 
 	// ------------------------------------------------------------
 	// TURN UNDEAD
-	//
-	// Turn Undead is a damage spell with an additional chance
-	// to inflict Fear on a surviving undead monster.
 	// ------------------------------------------------------------
 
 	turned := false
@@ -1953,9 +2560,11 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 			spell.ID == 304
 
 	if !killed && isTurnUndead {
+
 		undeadPower := def.Immunities[gameworld.ImmunityUndead]
 
 		if canTurnUndead(spell.ID, undeadPower) {
+
 			spellcraft := player.Skills[23]
 
 			turnChance := turnUndeadChance(
@@ -1964,6 +2573,7 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 			)
 
 			if rand.Intn(100)+1 <= turnChance {
+
 				turned = true
 
 				e.applyMonsterStatEffect(
@@ -1988,42 +2598,31 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 	msgs = append(
 		msgs,
 		fmt.Sprintf(
-			"You gesture at %s%s.",
-			article,
-			name,
+			"You gesture at %s.",
+			displayName,
 		),
 	)
 
 	roomMsgs = append(
 		roomMsgs,
 		fmt.Sprintf(
-			"%s gestures at %s%s.",
-			e.playerDisplayName(player),
-			article,
-			name,
+			"%s gestures at %s.",
+			casterName,
+			displayName,
 		),
 	)
 
-	msgs = append(
-		msgs,
-		flavorSelf,
-	)
+	msgs = append(msgs, flavorPlayer)
+	roomMsgs = append(roomMsgs, flavorRoom)
 
-	roomMsgs = append(
-		roomMsgs,
-		flavorSelf,
-	)
-
-	msgs = append(
-		msgs,
-		flavorDmg,
-	)
+	msgs = append(msgs, flavorDmg)
 
 	// ------------------------------------------------------------
 	// SUCCESSFUL TURN
 	// ------------------------------------------------------------
 
 	if turned {
+
 		msgs = append(
 			msgs,
 			fmt.Sprintf(
@@ -2040,14 +2639,10 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 			),
 		)
 
-		// Immediate flee. FearEffect will cause continued fleeing
-		// on subsequent monster action ticks.
-		e.monsterFlee(
-			inst,
-			def,
-		)
+		// Immediate flee.
+		e.monsterFlee(inst, def)
 
-		// Turning also disengages the caster from this monster.
+		// Disengage only if this is the current combat target.
 		if player.CombatTarget != nil &&
 			player.CombatTarget.IsMonster &&
 			player.CombatTarget.MonsterID == inst.ID {
@@ -2057,6 +2652,7 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 		}
 
 	} else if !killed && isTurnUndead {
+
 		msgs = append(
 			msgs,
 			fmt.Sprintf(
@@ -2067,16 +2663,25 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 	}
 
 	if damageResult.BrokeCharm {
+
 		msgs = append(
 			msgs,
-			fmt.Sprintf("The pain snaps the %s out of the charm.", name),
+			fmt.Sprintf(
+				"The pain snaps the %s out of the charm.",
+				name,
+			),
 		)
 	}
 
 	if damageResult.DisruptedSpell {
+
 		msgs = append(
 			msgs,
-			fmt.Sprintf("%s%s's spell is disrupted!", article, name),
+			fmt.Sprintf(
+				"%s%s's spell is disrupted!",
+				article,
+				name,
+			),
 		)
 	}
 
@@ -2085,9 +2690,11 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 	// ------------------------------------------------------------
 
 	if killed {
+
 		deathText := def.TextOverrides["TEXD"]
 
 		if deathText != "" {
+
 			msgs = append(
 				msgs,
 				fmt.Sprintf(
@@ -2107,6 +2714,7 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 			)
 
 		} else {
+
 			msgs = append(
 				msgs,
 				"He collapses, dead.",
@@ -2121,14 +2729,16 @@ func (e *GameEngine) castDamageSpell(player *Player, spell *SpellDef, args []str
 			)
 		}
 
-		e.handleMonsterDeath(
-			player,
-			inst,
-			def,
-		)
+		e.handleMonsterDeath(player, inst, def)
 
-		player.CombatTarget = nil
-		player.Joined = false
+		// Only clear combat if we killed the current target.
+		if player.CombatTarget != nil &&
+			player.CombatTarget.IsMonster &&
+			player.CombatTarget.MonsterID == inst.ID {
+
+			player.CombatTarget = nil
+			player.Joined = false
+		}
 	}
 
 	return &CommandResult{
@@ -2155,20 +2765,43 @@ func durationByImmunity(base time.Duration, immunity int) time.Duration {
 }
 
 func (e *GameEngine) castHealSpell(player *Player, spell *SpellDef, args []string, showCastMessage bool) *CommandResult {
-	// Heal self by default, or target if specified.
+
+	// ---------------------------------------------------------
+	// FIND TARGET
+	// ---------------------------------------------------------
+
 	target := player
-	targetName := "yourself"
 
 	if len(args) > 0 {
-		t := strings.ToLower(strings.Join(args, " "))
-		if t != "me" && t != "myself" && t != "self" {
-			found := e.findPlayerInRoom(player, t)
-			if found != nil {
+		targetName := strings.ToLower(strings.Join(args, " "))
+
+		if targetName != "me" &&
+			targetName != "myself" &&
+			targetName != "self" {
+
+			if found := e.findPlayerInRoom(player, targetName); found != nil {
 				target = found
-				targetName = found.FirstName
 			}
 		}
 	}
+
+	casterName := e.playerDisplayName(player)
+	targetName := e.playerDisplayName(target)
+	selfCast := target == player
+
+	result := &CommandResult{}
+
+	if !selfCast {
+		result.TargetName = targetName
+	}
+
+	// ---------------------------------------------------------
+	// APPLY HEALING EFFECT
+	// ---------------------------------------------------------
+
+	var playerEffectMsg string
+	var targetEffectMsg string
+	var roomEffectMsg string
 
 	switch spell.StatusType {
 
@@ -2176,100 +2809,28 @@ func (e *GameEngine) castHealSpell(player *Player, spell *SpellDef, args []strin
 		target.RemoveStatEffectsBySource(EffectSourcePoison)
 		target.Poisoned = false
 
-		if showCastMessage {
-			if target == player {
-				return &CommandResult{
-					Messages: []string{
-						fmt.Sprintf(
-							"You gesture and cast %s on yourself. The poison leaves your system.",
-							spell.Name,
-						),
-					},
-					RoomBroadcast: []string{
-						fmt.Sprintf(
-							"%s gestures and casts %s.",
-							e.playerDisplayName(player),
-							spell.Name,
-						),
-					},
-				}
-			}
-
-			return &CommandResult{
-				Messages: []string{
-					fmt.Sprintf(
-						"You gesture and cast %s on %s. The poison leaves their system.",
-						spell.Name,
-						targetName,
-					),
-				},
-				RoomBroadcast: []string{
-					fmt.Sprintf(
-						"%s gestures and casts %s on %s.",
-						e.playerDisplayName(player),
-						spell.Name,
-						e.playerDisplayName(target),
-					),
-				},
-				TargetName: e.playerDisplayName(target),
-				TargetMsg: []string{
-					fmt.Sprintf(
-						"%s casts %s on you. The poison leaves your system.",
-						e.playerDisplayName(player),
-						spell.Name,
-					),
-				},
-			}
+		if selfCast {
+			playerEffectMsg = "The poison leaves your system."
+		} else {
+			playerEffectMsg = fmt.Sprintf(
+				"The poison leaves %s's system.",
+				targetName,
+			)
+			targetEffectMsg = "The poison leaves your system."
 		}
 
 	case RemoveDisease:
 		target.RemoveStatEffectsBySource(EffectSourceDisease)
 		target.Diseased = false
 
-		if showCastMessage {
-			if target == player {
-				return &CommandResult{
-					Messages: []string{
-						fmt.Sprintf(
-							"You gesture and cast %s on yourself. The disease leaves your system.",
-							spell.Name,
-						),
-					},
-					RoomBroadcast: []string{
-						fmt.Sprintf(
-							"%s gestures and casts %s.",
-							e.playerDisplayName(player),
-							spell.Name,
-						),
-					},
-				}
-			}
-
-			return &CommandResult{
-				Messages: []string{
-					fmt.Sprintf(
-						"You gesture and cast %s on %s. The disease leaves their system.",
-						spell.Name,
-						targetName,
-					),
-				},
-				RoomBroadcast: []string{
-					fmt.Sprintf(
-						"%s gestures and casts %s on %s.",
-						e.playerDisplayName(player),
-						spell.Name,
-						e.playerDisplayName(target),
-					),
-				},
-				TargetName: e.playerDisplayName(target),
-				TargetMsg: []string{
-					fmt.Sprintf(
-						"%s casts %s on you. The disease leaves your system.",
-						e.playerDisplayName(player),
-						spell.Name,
-					),
-				},
-			}
+		if selfCast {
+			playerEffectMsg = "The disease leaves your system."
+		} else {
+			playerEffectMsg = fmt.Sprintf(
+				"The disease leaves %s's system.",
+				targetName,
+			)
+			targetEffectMsg = "The disease leaves your system."
 		}
 
 	case StatFatigue:
@@ -2280,142 +2841,34 @@ func (e *GameEngine) castHealSpell(player *Player, spell *SpellDef, args []strin
 			target.Fatigue = target.MaxFatigue
 		}
 
-		if showCastMessage {
-			if target == player {
-				return &CommandResult{
-					Messages: []string{
-						fmt.Sprintf(
-							"You gesture and cast %s on yourself. You feel invigorated. [Fatigue: %d/%d]",
-							spell.Name,
-							target.Fatigue,
-							target.MaxFatigue,
-						),
-					},
-					RoomBroadcast: []string{
-						fmt.Sprintf(
-							"%s gestures and casts %s. %s looks invigorated.",
-							e.playerDisplayName(player),
-							spell.Name,
-							e.playerDisplayName(player),
-						),
-					},
-				}
-			}
-
-			return &CommandResult{
-				Messages: []string{
-					fmt.Sprintf(
-						"You gesture and cast %s on %s. %s looks invigorated.",
-						spell.Name,
-						targetName,
-						targetName,
-					),
-				},
-				RoomBroadcast: []string{
-					fmt.Sprintf(
-						"%s gestures at %s. %s looks invigorated.",
-						e.playerDisplayName(player),
-						e.playerDisplayName(target),
-						e.playerDisplayName(target),
-					),
-				},
-				TargetName: e.playerDisplayName(target),
-				TargetMsg: []string{
-					fmt.Sprintf(
-						"%s gestures at you. You feel invigorated. [Fatigue: %d/%d]",
-						e.playerDisplayName(player),
-						target.Fatigue,
-						target.MaxFatigue,
-					),
-				},
-			}
+		if selfCast {
+			playerEffectMsg = fmt.Sprintf(
+				"You feel invigorated. [Fatigue: %d/%d]",
+				target.Fatigue,
+				target.MaxFatigue,
+			)
+		} else {
+			playerEffectMsg = fmt.Sprintf(
+				"%s looks invigorated.",
+				targetName,
+			)
+			targetEffectMsg = fmt.Sprintf(
+				"You feel invigorated. [Fatigue: %d/%d]",
+				target.Fatigue,
+				target.MaxFatigue,
+			)
 		}
 
-		// Non-cast application.
-		return &CommandResult{
-			Messages: []string{
-				fmt.Sprintf(
-					"You feel invigorated. [Fatigue: %d/%d]",
-					target.Fatigue,
-					target.MaxFatigue,
-				),
-			},
-		}
+		roomEffectMsg = fmt.Sprintf(
+			"%s looks invigorated.",
+			targetName,
+		)
 
 	case StatBodyPoint:
-		heal := rand.Intn(spell.HealMax-spell.HealMin+1) + spell.HealMin
-
-		target.BodyPoints += heal
-		if target.BodyPoints > target.MaxBodyPoints {
-			target.BodyPoints = target.MaxBodyPoints
-		}
-
-		if showCastMessage {
-			if target == player {
-				return &CommandResult{
-					Messages: []string{
-						fmt.Sprintf(
-							"You gesture and cast %s on yourself, healing %d body points. [BP: %d/%d]",
-							spell.Name,
-							heal,
-							target.BodyPoints,
-							target.MaxBodyPoints,
-						),
-					},
-					RoomBroadcast: []string{
-						fmt.Sprintf(
-							"%s gestures and casts %s.",
-							e.playerDisplayName(player),
-							spell.Name,
-						),
-					},
-				}
-			}
-
-			return &CommandResult{
-				Messages: []string{
-					fmt.Sprintf(
-						"You gesture and cast %s on %s, healing %d body points.",
-						spell.Name,
-						targetName,
-						heal,
-					),
-				},
-				RoomBroadcast: []string{
-					fmt.Sprintf(
-						"%s gestures and casts %s on %s.",
-						e.playerDisplayName(player),
-						spell.Name,
-						e.playerDisplayName(target),
-					),
-				},
-				TargetName: e.playerDisplayName(target),
-				TargetMsg: []string{
-					fmt.Sprintf(
-						"%s casts %s on you, healing %d body points. [BP: %d/%d]",
-						e.playerDisplayName(player),
-						spell.Name,
-						heal,
-						target.BodyPoints,
-						target.MaxBodyPoints,
-					),
-				},
-			}
-		}
-
-		return &CommandResult{
-			Messages: []string{
-				fmt.Sprintf(
-					"You feel a little better. [BP: %d/%d]",
-					target.BodyPoints,
-					target.MaxBodyPoints,
-				),
-			},
-		}
+		fallthrough
 
 	default:
-		// Preserve the old behavior for any heal spell that hasn't
-		// explicitly been assigned a healing resource yet.
+		// Preserve default BodyPoint healing behavior.
 		heal := rand.Intn(spell.HealMax-spell.HealMin+1) + spell.HealMin
 
 		target.BodyPoints += heal
@@ -2423,71 +2876,145 @@ func (e *GameEngine) castHealSpell(player *Player, spell *SpellDef, args []strin
 			target.BodyPoints = target.MaxBodyPoints
 		}
 
-		if showCastMessage {
-			if target == player {
-				return &CommandResult{
-					Messages: []string{
-						fmt.Sprintf(
-							"You gesture and cast %s on yourself, healing %d body points. [BP: %d/%d]",
-							spell.Name,
-							heal,
-							target.BodyPoints,
-							target.MaxBodyPoints,
-						),
-					},
-					RoomBroadcast: []string{
-						fmt.Sprintf(
-							"%s gestures and casts %s.",
-							e.playerDisplayName(player),
-							spell.Name,
-						),
-					},
-				}
-			}
-
-			return &CommandResult{
-				Messages: []string{
-					fmt.Sprintf(
-						"You gesture and cast %s on %s, healing %d body points.",
-						spell.Name,
-						targetName,
-						heal,
-					),
-				},
-				RoomBroadcast: []string{
-					fmt.Sprintf(
-						"%s gestures and casts %s on %s.",
-						e.playerDisplayName(player),
-						spell.Name,
-						e.playerDisplayName(target),
-					),
-				},
-				TargetName: e.playerDisplayName(target),
-				TargetMsg: []string{
-					fmt.Sprintf(
-						"%s casts %s on you, healing %d body points. [BP: %d/%d]",
-						e.playerDisplayName(player),
-						spell.Name,
-						heal,
-						target.BodyPoints,
-						target.MaxBodyPoints,
-					),
-				},
-			}
-		}
-
-		return &CommandResult{
-			Messages: []string{
-				fmt.Sprintf(
-					"You feel a little better. [BP: %d/%d]",
-					target.BodyPoints,
-					target.MaxBodyPoints,
-				),
-			},
+		if selfCast {
+			playerEffectMsg = fmt.Sprintf(
+				"You feel a little better. [BP: %d/%d]",
+				target.BodyPoints,
+				target.MaxBodyPoints,
+			)
+		} else {
+			playerEffectMsg = fmt.Sprintf(
+				"%s is healed for %d body points.",
+				targetName,
+				heal,
+			)
+			targetEffectMsg = fmt.Sprintf(
+				"You are healed for %d body points. [BP: %d/%d]",
+				heal,
+				target.BodyPoints,
+				target.MaxBodyPoints,
+			)
 		}
 	}
 
-	return &CommandResult{}
+	// ---------------------------------------------------------
+	// CASTING ANNOUNCEMENT
+	// ---------------------------------------------------------
+
+	if showCastMessage {
+
+		castTarget := targetName
+		if selfCast {
+			castTarget = "yourself"
+		}
+
+		result.Messages = append(
+			result.Messages,
+			fmt.Sprintf(
+				"You gesture and cast %s on %s.",
+				spell.Name,
+				castTarget,
+			),
+		)
+
+		if selfCast {
+			result.RoomBroadcast = append(
+				result.RoomBroadcast,
+				fmt.Sprintf(
+					"%s gestures and casts %s.",
+					casterName,
+					spell.Name,
+				),
+			)
+		} else {
+			result.RoomBroadcast = append(
+				result.RoomBroadcast,
+				fmt.Sprintf(
+					"%s gestures and casts %s on %s.",
+					casterName,
+					spell.Name,
+					targetName,
+				),
+			)
+
+			result.TargetMsg = append(
+				result.TargetMsg,
+				fmt.Sprintf(
+					"%s casts %s on you.",
+					casterName,
+					spell.Name,
+				),
+			)
+		}
+	}
+
+	// ---------------------------------------------------------
+	// SPELL STATUS MESSAGE
+	// ---------------------------------------------------------
+
+	if spell.StatusMsg != "" {
+
+		playerTarget := targetName
+		if selfCast {
+			playerTarget = "you"
+		}
+
+		result.Messages = append(
+			result.Messages,
+			formatStatusMsg(
+				spell.StatusMsg,
+				"You",
+				playerTarget,
+				true,
+			),
+		)
+
+		result.RoomBroadcast = append(
+			result.RoomBroadcast,
+			formatStatusMsg(
+				spell.StatusMsg,
+				casterName,
+				targetName,
+				false,
+			),
+		)
+
+		if !selfCast {
+			result.TargetMsg = append(
+				result.TargetMsg,
+				formatStatusMsg(
+					spell.StatusMsg,
+					casterName,
+					"you",
+					false,
+				),
+			)
+		}
+	}
+
+	// ---------------------------------------------------------
+	// HEALING RESULT
+	// ---------------------------------------------------------
+
+	if playerEffectMsg != "" {
+		result.Messages = append(result.Messages, playerEffectMsg)
+	}
+
+	if roomEffectMsg != "" && showCastMessage {
+		result.RoomBroadcast = append(
+			result.RoomBroadcast,
+			roomEffectMsg,
+		)
+	}
+
+	if targetEffectMsg != "" && !selfCast {
+		result.TargetMsg = append(
+			result.TargetMsg,
+			targetEffectMsg,
+		)
+	}
+
+	return result
 }
 
 func (e *GameEngine) castBuffSpell(player *Player, spell *SpellDef, args []string, showCastMessage bool) *CommandResult {
@@ -2500,20 +3027,7 @@ func (e *GameEngine) castBuffSpell(player *Player, spell *SpellDef, args []strin
 	}
 
 	// Check for existing spell family effect
-	if !prepareSpellFamilyEffect(player, spell) {
-		return &CommandResult{
-			Messages: []string{
-				fmt.Sprintf(
-					"You gesture and cast %s, but a stronger %s spell is already affecting you.",
-					spell.Name,
-					spell.Family,
-				),
-			},
-			RoomBroadcast: []string{
-				fmt.Sprintf("%s gestures and casts %s.", e.playerDisplayName(player), spell.Name),
-			},
-		}
-	}
+	prepareSpellFamilyEffect(player, spell)
 
 	// Generic stat/status buff
 	if spell.StatusType != 0 {
@@ -2592,20 +3106,7 @@ func (e *GameEngine) castDefenseSpell(player *Player, spell *SpellDef, args []st
 		buffDuration = 30 * time.Minute
 	}
 
-	if !prepareSpellFamilyEffect(player, spell) {
-		return &CommandResult{
-			Messages: []string{
-				fmt.Sprintf(
-					"You gesture and cast %s, but a stronger %s spell is already affecting you.",
-					spell.Name,
-					spell.Family,
-				),
-			},
-			RoomBroadcast: []string{
-				fmt.Sprintf("%s gestures and casts %s.", e.playerDisplayName(player), spell.Name),
-			},
-		}
-	}
+	prepareSpellFamilyEffect(player, spell)
 
 	player.ApplyStatEffect(
 		spell.ID,
@@ -2627,6 +3128,50 @@ func (e *GameEngine) castDefenseSpell(player *Player, spell *SpellDef, args []st
 		RoomBroadcast: []string{
 			fmt.Sprintf("%s gestures and casts %s.", e.playerDisplayName(player), spell.Name),
 		},
+	}
+}
+
+func (e *GameEngine) applyMassProtection(player *Player, spell *SpellDef, duration time.Duration) {
+	if e.sessions == nil {
+		return
+	}
+
+	// Identify the group leader.
+	leaderName := player.FirstName
+	if player.Following != "" {
+		leaderName = player.Following
+	}
+
+	for _, member := range e.sessions.OnlinePlayers() {
+		if member == nil ||
+			member == player ||
+			member.Dead ||
+			member.RoomNumber != player.RoomNumber {
+			continue
+		}
+
+		// Must be the group leader or following the same leader.
+		if member.FirstName != leaderName &&
+			member.Following != leaderName {
+			continue
+		}
+
+		prepareSpellFamilyEffect(member, spell)
+
+		member.ApplyStatEffect(
+			spell.ID,
+			EffectSourceSpell,
+			spell.StatusType,
+			20,
+			duration,
+			spell.Ticks,
+		)
+
+		if e.sendToPlayer != nil {
+			e.sendToPlayer(member.FirstName, []string{
+				"A large white sphere of light encircles you.",
+			})
+		}
 	}
 }
 
@@ -2696,6 +3241,22 @@ func addItemAdjective(item *InventoryItem, adj int) bool {
 
 	// All adjective slots are already occupied.
 	return false
+}
+
+func removeItemAdjective(adj1, adj2, adj3 *int, adj int) {
+	if adj <= 0 {
+		return
+	}
+
+	if *adj1 == adj {
+		*adj1 = 0
+	}
+	if *adj2 == adj {
+		*adj2 = 0
+	}
+	if *adj3 == adj {
+		*adj3 = 0
+	}
 }
 
 func (e *GameEngine) traitAdjective(traitName string) int {
@@ -3004,7 +3565,6 @@ func (e *GameEngine) castUtilitySpell(ctx context.Context, player *Player, spell
 		result.Messages = []string{
 			"What are you referring to? Please be more specific.",
 		}
-
 	case 406: // Dispel Invisibility
 		result.Messages = []string{
 			"You gesture, sending a wave of magic through the area.",
@@ -3133,6 +3693,18 @@ func (e *GameEngine) castUtilitySpell(ctx context.Context, player *Player, spell
 				e.playerDisplayName(player),
 			))
 
+	case 505: // Freedom
+		player.RemoveStatEffect(RestrainedEffect)
+
+		return &CommandResult{
+			Messages: []string{
+				"You gesture and your restraints melt away.",
+			},
+			RoomBroadcast: []string{
+				e.playerDisplayName(player) + " gestures and breaks free of their restraints.",
+			},
+		}
+
 	default:
 		result.Messages = []string{
 			fmt.Sprintf(
@@ -3161,9 +3733,9 @@ func spellDmgNoun(dmgType string) string {
 	}
 }
 
-func prepareSpellFamilyEffect(player *Player, spell *SpellDef) bool {
+func prepareSpellFamilyEffect(player *Player, spell *SpellDef) {
 	if spell.Family == "" {
-		return true
+		return
 	}
 
 	for i := len(player.ActiveStatEffects) - 1; i >= 0; i-- {
@@ -3178,24 +3750,12 @@ func prepareSpellFamilyEffect(player *Player, spell *SpellDef) bool {
 			continue
 		}
 
-		// Do not let a weaker spell replace a stronger one.
-		if existingSpell.Level > spell.Level {
-			return false
-		}
-
-		// Same spell stays in place so ApplyStatEffect refreshes it.
-		if existingSpell.ID == spell.ID {
-			return true
-		}
-
-		// Stronger incoming spell replaces the weaker family member.
+		// Remove any existing spell in this family.
 		player.ActiveStatEffects = append(
 			player.ActiveStatEffects[:i],
 			player.ActiveStatEffects[i+1:]...,
 		)
 	}
-
-	return true
 }
 
 func (e *GameEngine) identifyItem(player *Player, item *InventoryItem) []string {

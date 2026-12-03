@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"maps"
 	"math/rand"
 	"regexp"
 	"sort"
@@ -598,6 +599,9 @@ func NewGameEngine(db *mongo.Database, parsed *gameworld.ParsedData) *GameEngine
 	e.seasonalMonsterLists = parsed.SeasonalMonsterLists
 	e.seasonalRooms = parsed.SeasonalRooms
 	e.currentSeason = GameSeason()
+	// Resolve shared macro references for rooms and item archetypes.
+	e.resolveAllMacros()
+
 	e.applySeasonalRooms()
 	e.forageDefs = e.buildActiveForageDefs()
 	e.monsterLists = e.buildActiveMonsterLists()
@@ -771,11 +775,7 @@ func extractOriginalArgs(input string) string {
 
 const maxInputLength = 500
 
-func (e *GameEngine) ProcessCommand(
-	ctx context.Context,
-	player *Player,
-	input string,
-) *CommandResult {
+func (e *GameEngine) ProcessCommand(ctx context.Context, player *Player, input string) *CommandResult {
 
 	// Run the existing command handler unchanged.
 	result := e.executeCommand(ctx, player, input)
@@ -813,11 +813,7 @@ func (e *GameEngine) ProcessCommand(
 	return result
 }
 
-func (e *GameEngine) RunMacroVerbScripts(
-	player *Player,
-	room *gameworld.Room,
-	verb string,
-) *ScriptContext {
+func (e *GameEngine) RunMacroVerbScripts(player *Player, room *gameworld.Room, verb string) *ScriptContext {
 
 	sc := &ScriptContext{
 		Player:             player,
@@ -832,35 +828,14 @@ func (e *GameEngine) RunMacroVerbScripts(
 
 	verb = strings.ToUpper(verb)
 
-	for _, block := range room.Scripts {
-		if block.Type != "ACTION" {
-			continue
-		}
-
-		for _, action := range block.Actions {
-			if !strings.EqualFold(action.Command, "CALL") ||
-				len(action.Args) == 0 {
-				continue
-			}
-
-			macroNum, err := strconv.Atoi(action.Args[0])
-			if err != nil {
-				continue
-			}
-
-			macro := e.Macros[macroNum]
-			if macro == nil {
-				continue
-			}
-
-			for _, macroBlock := range macro.Scripts {
-				sc.execEventTree(
-					macroBlock,
-					"IFVERB",
-					verb,
-					"-1",
-				)
-			}
+	for _, macro := range room.ResolvedMacros {
+		for _, macroBlock := range macro.Scripts {
+			sc.execEventTree(
+				macroBlock,
+				"IFVERB",
+				verb,
+				"-1",
+			)
 		}
 	}
 
@@ -1224,6 +1199,7 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 					ctx,
 					player,
 					dir,
+					false,
 				)
 
 				moveResult.Messages = append(
@@ -1239,7 +1215,7 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 			ctx,
 			player,
 			dir,
-		)
+			false)
 	}
 	// Resolve verb abbreviations — try exact match first, then unique prefix
 	verb = resolveVerb(verb)
@@ -1300,6 +1276,8 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 			return &CommandResult{Messages: []string{"You don't see that person here."}}
 		}
 		return e.doHealth(player)
+	case "WEA", "WEATHER":
+		return e.cmdWeather(player)
 	case "WIELD":
 		result := e.doWield(ctx, player, args)
 		e.RefreshEncumbrance(player)
@@ -1447,6 +1425,8 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 		return e.doInfo(player)
 	case "REROLL":
 		return e.doRerollStats(ctx, player, args)
+	case "TARGET", "TAR":
+		return e.doTarget(player, args)
 	case "TIME":
 		period := "day"
 		if IsNight() {
@@ -1698,13 +1678,13 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 		player.RoundTimeExpiry = time.Now().Add(5 * time.Second)
 
 		msgs := []string{"You search the area.", "[Round: 5 sec]"}
-		perceptionCheck := player.EffectiveStat(StatPerception) + player.Skills[33]*5 // Stealth skill helps detection
+		perceptionCheck := player.EffectiveStat(StatPerception) + player.EffectiveSkill(33)*5 // Stealth skill helps detection
 		var revealed []string
 		if e.sessions != nil {
 			for _, p := range e.sessions.OnlinePlayers() {
 				if p.RoomNumber == player.RoomNumber && p.Hidden && !p.EtherealActive && p.FirstName != player.FirstName {
 					// Perception vs their stealth
-					stealthRating := p.Agility + p.Skills[33]*5
+					stealthRating := p.Agility + p.EffectiveSkill(33)*5
 					if rand.Intn(100)+perceptionCheck > stealthRating {
 						p.Hidden = false
 						revealed = append(revealed, p.FirstName)
@@ -1818,12 +1798,12 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 		if player.Position != 4 {
 			return &CommandResult{Messages: []string{"You must be flying to ascend."}}
 		}
-		return e.doMove(ctx, player, "U")
+		return e.doMove(ctx, player, "U", false)
 	case "DESCEND":
 		if player.Position != 4 {
 			return &CommandResult{Messages: []string{"You must be flying to descend."}}
 		}
-		return e.doMove(ctx, player, "D")
+		return e.doMove(ctx, player, "D", false)
 	case "LAND":
 		if player.Position != 4 {
 			return &CommandResult{Messages: []string{"You aren't flying."}}
@@ -2338,8 +2318,97 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 	}
 }
 
-func (e *GameEngine) RunMacroPreverbScripts(player *Player, room *gameworld.Room, verb string) *ScriptContext {
+func (e *GameEngine) doTarget(player *Player, args []string) *CommandResult {
 
+	if len(args) == 1 && strings.EqualFold(args[0], "clear") {
+		player.Targets = nil
+		return &CommandResult{
+			Messages: []string{"Targets cleared."},
+		}
+	}
+
+	if len(args) > 0 {
+		target := strings.Join(args, " ")
+		inst, _ := e.findMonsterInRoom(player, target)
+
+		if inst == nil {
+			return &CommandResult{
+				Messages: []string{
+					"What are you referring to?  Please be more specific.",
+				},
+			}
+		}
+
+		for _, id := range player.Targets {
+			if id == inst.ID {
+				return &CommandResult{
+					Messages: []string{"Already a target."},
+				}
+			}
+		}
+
+		player.Targets = append(player.Targets, inst.ID)
+	}
+
+	msgs := []string{"Targets now include:"}
+	monsters := e.monsterMgr.MonstersInRoom(player.RoomNumber)
+
+	for _, id := range player.Targets {
+		for _, inst := range monsters {
+			if inst.ID != id || !inst.Alive {
+				continue
+			}
+
+			def := e.monsters[inst.DefNumber]
+			if def != nil {
+				name := FormatMonsterName(def, e.monAdjs)
+				article := articleFor(name, def.Unique)
+				fullName := article + name
+				msgs = append(msgs, strings.ToUpper(fullName[:1])+fullName[1:])
+			}
+
+			break
+		}
+	}
+
+	if len(msgs) == 1 {
+		msgs = []string{"You have no targets."}
+	}
+
+	return &CommandResult{Messages: msgs}
+}
+
+func (e *GameEngine) getValidTargets(player *Player) []int {
+
+	if e.monsterMgr == nil {
+		return nil
+	}
+
+	monsters := e.monsterMgr.MonstersInRoom(player.RoomNumber)
+
+	var targets []int
+
+	for _, id := range player.Targets {
+		for _, inst := range monsters {
+
+			if inst.ID != id ||
+				!inst.Alive ||
+				inst.HasStatEffect(InvisibilityEffect) {
+				continue
+			}
+
+			targets = append(targets, id)
+			break
+		}
+	}
+
+	// Remove dead, absent or invisible monsters.
+	player.Targets = targets
+
+	return targets
+}
+
+func (e *GameEngine) RunMacroPreverbScripts(player *Player, room *gameworld.Room, verb string) *ScriptContext {
 	sc := &ScriptContext{
 		Player:             player,
 		Room:               room,
@@ -2353,30 +2422,9 @@ func (e *GameEngine) RunMacroPreverbScripts(player *Player, room *gameworld.Room
 
 	verb = strings.ToUpper(verb)
 
-	for _, block := range room.Scripts {
-		if block.Type != "ACTION" {
-			continue
-		}
-
-		for _, action := range block.Actions {
-			if !strings.EqualFold(action.Command, "CALL") ||
-				len(action.Args) == 0 {
-				continue
-			}
-
-			macroNum, err := strconv.Atoi(action.Args[0])
-			if err != nil {
-				continue
-			}
-
-			macro := e.Macros[macroNum]
-			if macro == nil {
-				continue
-			}
-
-			for _, macroBlock := range macro.Scripts {
-				sc.execEventTree(macroBlock, "IFPREVERB", verb, "-1")
-			}
+	for _, macro := range room.ResolvedMacros {
+		for _, macroBlock := range macro.Scripts {
+			sc.execEventTree(macroBlock, "IFPREVERB", verb, "-1")
 		}
 	}
 
@@ -2882,7 +2930,7 @@ func resolveVerb(input string) string {
 	return input
 }
 
-func (e *GameEngine) doMove(ctx context.Context, player *Player, dir string) *CommandResult {
+func (e *GameEngine) doMove(ctx context.Context, player *Player, dir string, sneaking bool) *CommandResult {
 
 	if player.RoundTimeExpiry.After(time.Now()) {
 		remaining := int(time.Until(player.RoundTimeExpiry).Seconds()) + 1
@@ -2905,9 +2953,9 @@ func (e *GameEngine) doMove(ctx context.Context, player *Player, dir string) *Co
 		}
 	}
 
-	// Normal movement reveals hidden players
-	// (but not Ethereal Projection — that's psi-maintained).
-	if player.Hidden && !player.EtherealActive {
+	// Normal movement reveals hidden players.
+	// Successful sneaking preserves concealment.
+	if player.Hidden && !player.EtherealActive && !sneaking {
 		player.Hidden = false
 	}
 
@@ -3093,7 +3141,7 @@ func (e *GameEngine) doMove(ctx context.Context, player *Player, dir string) *Co
 	// Movement messaging.
 	// ------------------------------------------------------------
 
-	if !player.GMInvis {
+	if !player.GMInvis && !player.Hidden {
 		if player.ExitEcho != "" {
 			result.OldRoomMsg = []string{
 				player.ExitEcho,
@@ -4257,17 +4305,18 @@ func (e *GameEngine) doLookAt(player *Player, args []string, preverb string) *Co
 		}
 
 		tempRI := gameworld.RoomItem{
-			Ref:       -1,
-			Archetype: ii.Archetype,
-			Adj1:      ii.Adj1,
-			Adj2:      ii.Adj2,
-			Adj3:      ii.Adj3,
-			Val1:      ii.Val1,
-			Val2:      ii.Val2,
-			Val3:      ii.Val3,
-			Val4:      ii.Val4,
-			Val5:      ii.Val5,
-			Traits:    ii.Traits,
+			Ref:              -1,
+			Archetype:        ii.Archetype,
+			Adj1:             ii.Adj1,
+			Adj2:             ii.Adj2,
+			Adj3:             ii.Adj3,
+			Val1:             ii.Val1,
+			Val2:             ii.Val2,
+			Val3:             ii.Val3,
+			Val4:             ii.Val4,
+			Val5:             ii.Val5,
+			Traits:           ii.Traits,
+			TraitExpirations: ii.TraitExpirations,
 		}
 
 		// Run EXAMINE preverb scripts before normal examine behavior.
@@ -4341,6 +4390,16 @@ func (e *GameEngine) doLookAt(player *Player, args []string, preverb string) *Co
 			}
 		}
 
+		if player.IsGM {
+			result.Messages = append(result.Messages,
+				e.itemExamineTraits(
+					itemDef,
+					ii.Traits,
+					ii.TraitExpirations,
+				)...,
+			)
+		}
+
 		return result
 	}
 
@@ -4349,6 +4408,42 @@ func (e *GameEngine) doLookAt(player *Player, args []string, preverb string) *Co
 			"You don't see that here.",
 		},
 	}
+}
+
+func (e *GameEngine) itemExamineTraits(def *gameworld.ItemDef, traits []string, expirations map[string]time.Time) []string {
+	msgs := []string{"Archetype traits:"}
+
+	if def == nil || len(def.Traits) == 0 {
+		msgs = append(msgs, "  None")
+	} else {
+		for _, name := range def.Traits {
+			msgs = append(msgs, "  "+name)
+		}
+	}
+
+	msgs = append(msgs, "Instance traits:")
+
+	if len(traits) == 0 {
+		msgs = append(msgs, "  None")
+	}
+
+	for _, name := range traits {
+		status := "Permanent"
+
+		if expires, ok := expirations[name]; ok {
+			remaining := time.Until(expires)
+
+			if remaining <= 0 {
+				status = "Expired"
+			} else {
+				status = remaining.Round(time.Second).String() + " remaining"
+			}
+		}
+
+		msgs = append(msgs, fmt.Sprintf("  %s (%s)", name, status))
+	}
+
+	return msgs
 }
 
 func (e *GameEngine) itemEnchantments(item *InventoryItem, def *gameworld.ItemDef) []string {
@@ -5617,15 +5712,24 @@ func (e *GameEngine) applyScriptResult(
 }
 
 func (e *GameEngine) breakInvisibility(player *Player) bool {
-	if player == nil || !player.Invisible {
+	if player == nil {
 		return false
 	}
 
-	player.Invisible = false
+	broken := false
 
-	player.RemoveStatEffect(InvisibilityEffect)
+	if player.Invisible {
+		player.Invisible = false
+		player.RemoveStatEffect(InvisibilityEffect)
+		broken = true
+	}
 
-	return true
+	if player.Hidden {
+		player.Hidden = false
+		broken = true
+	}
+
+	return broken
 }
 
 func (e *GameEngine) checkPlayerCanMove(player *Player) *CommandResult {
@@ -6388,17 +6492,18 @@ func (e *GameEngine) doItemInteraction(ctx context.Context, player *Player, verb
 		// Scripts currently expect a RoomItem, so make a temporary
 		// script-context item from the real InventoryItem.
 		tempRI := gameworld.RoomItem{
-			Ref:       -1,
-			Archetype: ii.Archetype,
-			Adj1:      ii.Adj1,
-			Adj2:      ii.Adj2,
-			Adj3:      ii.Adj3,
-			Val1:      ii.Val1,
-			Val2:      ii.Val2,
-			Val3:      ii.Val3,
-			Val4:      ii.Val4,
-			Val5:      ii.Val5,
-			Traits:    ii.Traits,
+			Ref:              -1,
+			Archetype:        ii.Archetype,
+			Adj1:             ii.Adj1,
+			Adj2:             ii.Adj2,
+			Adj3:             ii.Adj3,
+			Val1:             ii.Val1,
+			Val2:             ii.Val2,
+			Val3:             ii.Val3,
+			Val4:             ii.Val4,
+			Val5:             ii.Val5,
+			Traits:           ii.Traits,
+			TraitExpirations: ii.TraitExpirations,
 		}
 
 		// Detect Magic only needs item resolution + magic power.
@@ -6596,6 +6701,80 @@ func (e *GameEngine) doATest(ctx context.Context, player *Player) *CommandResult
 			"TEST: No archetype 45 sword found.",
 		},
 		PlayerState: player,
+	}
+}
+
+func (e *GameEngine) addItemTrait(traits *[]string, expirations *map[string]time.Time, trait string, duration time.Duration) {
+	trait = strings.ToUpper(trait)
+
+	// Make sure the trait exists.
+	if e.traits[trait] == nil {
+		return
+	}
+
+	// Don't attach duplicate traits.
+	for _, existing := range *traits {
+		if existing == trait {
+			return
+		}
+	}
+
+	*traits = append(*traits, trait)
+
+	// Zero duration means permanent.
+	if duration > 0 {
+		if *expirations == nil {
+			*expirations = make(map[string]time.Time)
+		}
+
+		(*expirations)[trait] = time.Now().Add(duration)
+	}
+}
+
+func (e *GameEngine) removeItemTrait(traits *[]string, expirations *map[string]time.Time, trait string, adj1, adj2, adj3 *int) {
+	trait = strings.ToUpper(trait)
+
+	for i, existing := range *traits {
+		if existing == trait {
+
+			*traits = append(
+				(*traits)[:i],
+				(*traits)[i+1:]...,
+			)
+
+			// Remove the associated adjective.
+			adj := e.traitAdjective(trait)
+			if adj > 0 {
+				removeItemAdjective(adj1, adj2, adj3, adj)
+			}
+
+			break
+		}
+	}
+
+	delete(*expirations, trait)
+
+	if len(*expirations) == 0 {
+		*expirations = nil
+	}
+}
+
+func (e *GameEngine) expireItemTraits(traits *[]string, expirations *map[string]time.Time, adj1, adj2, adj3 *int) {
+	if len(*expirations) == 0 {
+		return
+	}
+
+	now := time.Now()
+
+	for trait, expiresAt := range *expirations {
+		if !now.Before(expiresAt) {
+			e.removeItemTrait(
+				traits,
+				expirations,
+				trait,
+				adj1, adj2, adj3,
+			)
+		}
 	}
 }
 
@@ -6839,18 +7018,19 @@ func (e *GameEngine) doGet(ctx context.Context, player *Player, args []string) *
 			contents = append(
 				contents,
 				InventoryItem{
-					Archetype:  child.Archetype,
-					Adj1:       child.Adj1,
-					Adj2:       child.Adj2,
-					Adj3:       child.Adj3,
-					Val1:       child.Val1,
-					Val2:       child.Val2,
-					Val3:       child.Val3,
-					Val4:       child.Val4,
-					Val5:       child.Val5,
-					State:      child.State,
-					Traits:     append([]string(nil), child.Traits...),
-					Identified: child.Identified,
+					Archetype:        child.Archetype,
+					Adj1:             child.Adj1,
+					Adj2:             child.Adj2,
+					Adj3:             child.Adj3,
+					Val1:             child.Val1,
+					Val2:             child.Val2,
+					Val3:             child.Val3,
+					Val4:             child.Val4,
+					Val5:             child.Val5,
+					State:            child.State,
+					Traits:           append([]string(nil), child.Traits...),
+					TraitExpirations: maps.Clone(child.TraitExpirations),
+					Identified:       child.Identified,
 				},
 			)
 		}
@@ -6862,19 +7042,20 @@ func (e *GameEngine) doGet(ctx context.Context, player *Player, args []string) *
 		player.Inventory = append(
 			player.Inventory,
 			InventoryItem{
-				Archetype:  pickedUp.Archetype,
-				Adj1:       pickedUp.Adj1,
-				Adj2:       pickedUp.Adj2,
-				Adj3:       pickedUp.Adj3,
-				Val1:       pickedUp.Val1,
-				Val2:       pickedUp.Val2,
-				Val3:       pickedUp.Val3,
-				Val4:       pickedUp.Val4,
-				Val5:       pickedUp.Val5,
-				State:      pickedUp.State,
-				Contents:   contents,
-				Traits:     append([]string(nil), pickedUp.Traits...),
-				Identified: pickedUp.Identified,
+				Archetype:        pickedUp.Archetype,
+				Adj1:             pickedUp.Adj1,
+				Adj2:             pickedUp.Adj2,
+				Adj3:             pickedUp.Adj3,
+				Val1:             pickedUp.Val1,
+				Val2:             pickedUp.Val2,
+				Val3:             pickedUp.Val3,
+				Val4:             pickedUp.Val4,
+				Val5:             pickedUp.Val5,
+				State:            pickedUp.State,
+				Contents:         contents,
+				Traits:           append([]string(nil), pickedUp.Traits...),
+				TraitExpirations: maps.Clone(pickedUp.TraitExpirations),
+				Identified:       pickedUp.Identified,
 			},
 		)
 
@@ -7559,32 +7740,42 @@ func (e *GameEngine) doGetFromContainer(ctx context.Context, player *Player, raw
 
 		var contents []InventoryItem
 
-		for _, child := range room.Items {
-			if !child.IsPut || child.PutIn != pickedUp.Ref {
-				continue
+		isContainer := itemDef.Container == "IN" ||
+			itemDef.Container == "ON" ||
+			itemDef.Container == "BEHIND" ||
+			itemDef.Container == "UNDER" ||
+			itemDef.Type == "CONTAINER" ||
+			containsFlag(itemDef.Flags, "CONTAINER")
+
+		if isContainer {
+			for _, child := range room.Items {
+
+				if !child.IsPut || child.PutIn != pickedUp.Ref {
+					continue
+				}
+
+				contents = append(
+					contents,
+					InventoryItem{
+						Archetype: child.Archetype,
+						Adj1:      child.Adj1,
+						Adj2:      child.Adj2,
+						Adj3:      child.Adj3,
+						Val1:      child.Val1,
+						Val2:      child.Val2,
+						Val3:      child.Val3,
+						Val4:      child.Val4,
+						Val5:      child.Val5,
+						State:     child.State,
+
+						// Preserve the CHILD'S traits.
+						Traits:           append([]string(nil), child.Traits...),
+						TraitExpirations: maps.Clone(child.TraitExpirations),
+						Identified:       child.Identified,
+					},
+				)
 			}
-
-			contents = append(
-				contents,
-				InventoryItem{
-					Archetype: child.Archetype,
-					Adj1:      child.Adj1,
-					Adj2:      child.Adj2,
-					Adj3:      child.Adj3,
-					Val1:      child.Val1,
-					Val2:      child.Val2,
-					Val3:      child.Val3,
-					Val4:      child.Val4,
-					Val5:      child.Val5,
-					State:     child.State,
-
-					// Preserve the CHILD'S traits.
-					Traits:     append([]string(nil), child.Traits...),
-					Identified: child.Identified,
-				},
-			)
 		}
-
 		// ------------------------------------------------------------
 		// Add the item to player inventory, preserving its contents.
 		// ------------------------------------------------------------
@@ -7605,8 +7796,9 @@ func (e *GameEngine) doGetFromContainer(ctx context.Context, player *Player, raw
 				Contents:  contents,
 
 				// Preserve the picked-up item's own traits.
-				Traits:     append([]string(nil), pickedUp.Traits...),
-				Identified: pickedUp.Identified,
+				Traits:           append([]string(nil), pickedUp.Traits...),
+				TraitExpirations: maps.Clone(pickedUp.TraitExpirations),
+				Identified:       pickedUp.Identified,
 			},
 		)
 
@@ -8093,21 +8285,22 @@ func (e *GameEngine) doPut(ctx context.Context, player *Player, args []string) *
 	}
 
 	putItem := gameworld.RoomItem{
-		Ref:        nextRef,
-		Archetype:  ii.Archetype,
-		Adj1:       ii.Adj1,
-		Adj2:       ii.Adj2,
-		Adj3:       ii.Adj3,
-		Val1:       ii.Val1,
-		Val2:       ii.Val2,
-		Val3:       ii.Val3,
-		Val4:       ii.Val4,
-		Val5:       ii.Val5,
-		State:      ii.State,
-		IsPut:      true,
-		PutIn:      container.Ref,
-		Traits:     append([]string(nil), ii.Traits...),
-		Identified: ii.Identified,
+		Ref:              nextRef,
+		Archetype:        ii.Archetype,
+		Adj1:             ii.Adj1,
+		Adj2:             ii.Adj2,
+		Adj3:             ii.Adj3,
+		Val1:             ii.Val1,
+		Val2:             ii.Val2,
+		Val3:             ii.Val3,
+		Val4:             ii.Val4,
+		Val5:             ii.Val5,
+		State:            ii.State,
+		IsPut:            true,
+		PutIn:            container.Ref,
+		Traits:           append([]string(nil), ii.Traits...),
+		TraitExpirations: maps.Clone(ii.TraitExpirations),
+		Identified:       ii.Identified,
 	}
 
 	room.Items = append(room.Items, putItem)
@@ -8135,21 +8328,22 @@ func (e *GameEngine) doPut(ctx context.Context, player *Player, args []string) *
 		}
 
 		childRoomItem := gameworld.RoomItem{
-			Ref:        childRef,
-			Archetype:  child.Archetype,
-			Adj1:       child.Adj1,
-			Adj2:       child.Adj2,
-			Adj3:       child.Adj3,
-			Val1:       child.Val1,
-			Val2:       child.Val2,
-			Val3:       child.Val3,
-			Val4:       child.Val4,
-			Val5:       child.Val5,
-			State:      child.State,
-			IsPut:      true,
-			PutIn:      parentRef,
-			Traits:     append([]string(nil), child.Traits...),
-			Identified: child.Identified,
+			Ref:              childRef,
+			Archetype:        child.Archetype,
+			Adj1:             child.Adj1,
+			Adj2:             child.Adj2,
+			Adj3:             child.Adj3,
+			Val1:             child.Val1,
+			Val2:             child.Val2,
+			Val3:             child.Val3,
+			Val4:             child.Val4,
+			Val5:             child.Val5,
+			State:            child.State,
+			IsPut:            true,
+			PutIn:            parentRef,
+			Traits:           append([]string(nil), child.Traits...),
+			TraitExpirations: maps.Clone(child.TraitExpirations),
+			Identified:       child.Identified,
 		}
 
 		room.Items = append(room.Items, childRoomItem)
@@ -8799,19 +8993,20 @@ func (e *GameEngine) doDrop(ctx context.Context, player *Player, args []string) 
 		// --------------------------------------------------------
 
 		scriptItem := gameworld.RoomItem{
-			Ref:        -1,
-			Archetype:  ii.Archetype,
-			Adj1:       ii.Adj1,
-			Adj2:       ii.Adj2,
-			Adj3:       ii.Adj3,
-			Val1:       ii.Val1,
-			Val2:       ii.Val2,
-			Val3:       ii.Val3,
-			Val4:       ii.Val4,
-			Val5:       ii.Val5,
-			State:      ii.State,
-			Traits:     append([]string(nil), ii.Traits...),
-			Identified: ii.Identified,
+			Ref:              -1,
+			Archetype:        ii.Archetype,
+			Adj1:             ii.Adj1,
+			Adj2:             ii.Adj2,
+			Adj3:             ii.Adj3,
+			Val1:             ii.Val1,
+			Val2:             ii.Val2,
+			Val3:             ii.Val3,
+			Val4:             ii.Val4,
+			Val5:             ii.Val5,
+			State:            ii.State,
+			Traits:           append([]string(nil), ii.Traits...),
+			TraitExpirations: maps.Clone(ii.TraitExpirations),
+			Identified:       ii.Identified,
 		}
 
 		sc := e.RunPreverbScripts(
@@ -8852,19 +9047,20 @@ func (e *GameEngine) doDrop(ctx context.Context, player *Player, args []string) 
 		// --------------------------------------------------------
 
 		droppedItem := gameworld.RoomItem{
-			Ref:        len(room.Items),
-			Archetype:  ii.Archetype,
-			Adj1:       ii.Adj1,
-			Adj2:       ii.Adj2,
-			Adj3:       ii.Adj3,
-			Val1:       ii.Val1,
-			Val2:       ii.Val2,
-			Val3:       ii.Val3,
-			Val4:       ii.Val4,
-			Val5:       ii.Val5,
-			State:      ii.State,
-			Traits:     append([]string(nil), ii.Traits...),
-			Identified: ii.Identified,
+			Ref:              len(room.Items),
+			Archetype:        ii.Archetype,
+			Adj1:             ii.Adj1,
+			Adj2:             ii.Adj2,
+			Adj3:             ii.Adj3,
+			Val1:             ii.Val1,
+			Val2:             ii.Val2,
+			Val3:             ii.Val3,
+			Val4:             ii.Val4,
+			Val5:             ii.Val5,
+			State:            ii.State,
+			Traits:           append([]string(nil), ii.Traits...),
+			TraitExpirations: maps.Clone(ii.TraitExpirations),
+			Identified:       ii.Identified,
 		}
 
 		room.Items = append(
@@ -8884,21 +9080,22 @@ func (e *GameEngine) doDrop(ctx context.Context, player *Player, args []string) 
 
 		for _, child := range ii.Contents {
 			putItem := gameworld.RoomItem{
-				Ref:        droppedItem.Ref,
-				Archetype:  child.Archetype,
-				Adj1:       child.Adj1,
-				Adj2:       child.Adj2,
-				Adj3:       child.Adj3,
-				Val1:       child.Val1,
-				Val2:       child.Val2,
-				Val3:       child.Val3,
-				Val4:       child.Val4,
-				Val5:       child.Val5,
-				State:      child.State,
-				IsPut:      true,
-				PutIn:      droppedItem.Ref,
-				Traits:     append([]string(nil), child.Traits...),
-				Identified: child.Identified,
+				Ref:              droppedItem.Ref,
+				Archetype:        child.Archetype,
+				Adj1:             child.Adj1,
+				Adj2:             child.Adj2,
+				Adj3:             child.Adj3,
+				Val1:             child.Val1,
+				Val2:             child.Val2,
+				Val3:             child.Val3,
+				Val4:             child.Val4,
+				Val5:             child.Val5,
+				State:            child.State,
+				IsPut:            true,
+				PutIn:            droppedItem.Ref,
+				Traits:           append([]string(nil), child.Traits...),
+				TraitExpirations: maps.Clone(child.TraitExpirations),
+				Identified:       child.Identified,
 			}
 
 			room.Items = append(
@@ -9279,6 +9476,10 @@ func statName(stat StatID) string {
 		return "Restrained"
 	case ClawGrowth:
 		return "Claw Damage"
+	case DefensiveBuff:
+		return "Defense"
+	case StealthBuff:
+		return "Stealth"
 	default:
 		return "Unknown Stat"
 	}
@@ -10180,19 +10381,20 @@ func (e *GameEngine) doWear(ctx context.Context, player *Player, args []string) 
 		// ------------------------------------------------------------
 
 		scriptItem := gameworld.RoomItem{
-			Ref:        -1,
-			Archetype:  ii.Archetype,
-			Adj1:       ii.Adj1,
-			Adj2:       ii.Adj2,
-			Adj3:       ii.Adj3,
-			Val1:       ii.Val1,
-			Val2:       ii.Val2,
-			Val3:       ii.Val3,
-			Val4:       ii.Val4,
-			Val5:       ii.Val5,
-			State:      ii.State,
-			Traits:     append([]string(nil), ii.Traits...),
-			Identified: ii.Identified,
+			Ref:              -1,
+			Archetype:        ii.Archetype,
+			Adj1:             ii.Adj1,
+			Adj2:             ii.Adj2,
+			Adj3:             ii.Adj3,
+			Val1:             ii.Val1,
+			Val2:             ii.Val2,
+			Val3:             ii.Val3,
+			Val4:             ii.Val4,
+			Val5:             ii.Val5,
+			State:            ii.State,
+			Traits:           append([]string(nil), ii.Traits...),
+			TraitExpirations: maps.Clone(ii.TraitExpirations),
+			Identified:       ii.Identified,
 		}
 
 		sc := e.RunPreverbScripts(
@@ -10392,19 +10594,20 @@ func (e *GameEngine) doRemove(ctx context.Context, player *Player, args []string
 		// ------------------------------------------------------------
 
 		scriptItem := gameworld.RoomItem{
-			Ref:        -1,
-			Archetype:  ii.Archetype,
-			Adj1:       ii.Adj1,
-			Adj2:       ii.Adj2,
-			Adj3:       ii.Adj3,
-			Val1:       ii.Val1,
-			Val2:       ii.Val2,
-			Val3:       ii.Val3,
-			Val4:       ii.Val4,
-			Val5:       ii.Val5,
-			State:      ii.State,
-			Traits:     append([]string(nil), ii.Traits...),
-			Identified: ii.Identified,
+			Ref:              -1,
+			Archetype:        ii.Archetype,
+			Adj1:             ii.Adj1,
+			Adj2:             ii.Adj2,
+			Adj3:             ii.Adj3,
+			Val1:             ii.Val1,
+			Val2:             ii.Val2,
+			Val3:             ii.Val3,
+			Val4:             ii.Val4,
+			Val5:             ii.Val5,
+			State:            ii.State,
+			Traits:           append([]string(nil), ii.Traits...),
+			TraitExpirations: maps.Clone(ii.TraitExpirations),
+			Identified:       ii.Identified,
 		}
 
 		sc := e.RunPreverbScripts(
@@ -11435,17 +11638,18 @@ func (e *GameEngine) doGive(ctx context.Context, player *Player, args []string) 
 		// Run the inventory item's IFPREVERB GIVE script before
 		// performing the normal transfer.
 		scriptItem := gameworld.RoomItem{
-			Ref:       -1,
-			Archetype: ii.Archetype,
-			Adj1:      ii.Adj1,
-			Adj2:      ii.Adj2,
-			Adj3:      ii.Adj3,
-			Val1:      ii.Val1,
-			Val2:      ii.Val2,
-			Val3:      ii.Val3,
-			Val4:      ii.Val4,
-			Val5:      ii.Val5,
-			Traits:    append([]string(nil), ii.Traits...),
+			Ref:              -1,
+			Archetype:        ii.Archetype,
+			Adj1:             ii.Adj1,
+			Adj2:             ii.Adj2,
+			Adj3:             ii.Adj3,
+			Val1:             ii.Val1,
+			Val2:             ii.Val2,
+			Val3:             ii.Val3,
+			Val4:             ii.Val4,
+			Val5:             ii.Val5,
+			Traits:           append([]string(nil), ii.Traits...),
+			TraitExpirations: maps.Clone(ii.TraitExpirations),
 		}
 
 		sc := e.RunPreverbScripts(
@@ -12384,17 +12588,18 @@ func (e *GameEngine) doDrink(ctx context.Context, player *Player, args []string)
 				room := e.rooms[player.RoomNumber]
 
 				tempRI := gameworld.RoomItem{
-					Ref:       -1,
-					Archetype: child.Archetype,
-					Adj1:      child.Adj1,
-					Adj2:      child.Adj2,
-					Adj3:      child.Adj3,
-					Val1:      child.Val1,
-					Val2:      child.Val2,
-					Val3:      child.Val3,
-					Val4:      child.Val4,
-					Val5:      child.Val5,
-					Traits:    append([]string(nil), child.Traits...),
+					Ref:              -1,
+					Archetype:        child.Archetype,
+					Adj1:             child.Adj1,
+					Adj2:             child.Adj2,
+					Adj3:             child.Adj3,
+					Val1:             child.Val1,
+					Val2:             child.Val2,
+					Val3:             child.Val3,
+					Val4:             child.Val4,
+					Val5:             child.Val5,
+					Traits:           append([]string(nil), child.Traits...),
+					TraitExpirations: maps.Clone(child.TraitExpirations),
 				}
 
 				sc := e.RunVerbScripts(
@@ -12582,17 +12787,18 @@ func (e *GameEngine) doDrink(ctx context.Context, player *Player, args []string)
 		room := e.rooms[player.RoomNumber]
 
 		tempRI := gameworld.RoomItem{
-			Ref:       -1,
-			Archetype: ii.Archetype,
-			Adj1:      ii.Adj1,
-			Adj2:      ii.Adj2,
-			Adj3:      ii.Adj3,
-			Val1:      ii.Val1,
-			Val2:      ii.Val2,
-			Val3:      ii.Val3,
-			Val4:      ii.Val4,
-			Val5:      ii.Val5,
-			Traits:    append([]string(nil), ii.Traits...),
+			Ref:              -1,
+			Archetype:        ii.Archetype,
+			Adj1:             ii.Adj1,
+			Adj2:             ii.Adj2,
+			Adj3:             ii.Adj3,
+			Val1:             ii.Val1,
+			Val2:             ii.Val2,
+			Val3:             ii.Val3,
+			Val4:             ii.Val4,
+			Val5:             ii.Val5,
+			Traits:           append([]string(nil), ii.Traits...),
+			TraitExpirations: maps.Clone(ii.TraitExpirations),
 		}
 
 		sc := e.RunItemScripts(
@@ -13708,11 +13914,17 @@ func (e *GameEngine) doHide(ctx context.Context, player *Player) *CommandResult 
 	)
 
 	// Stealth skill check: base 25% + stealth*5 + AGI/10
-	stealthSkill := player.Skills[33]
+	stealthSkill := player.EffectiveSkill(33)
 	hideChance := 25 + stealthSkill*5 + player.EffectiveStat(StatAgility)/10
 	if hideChance > 95 {
 		hideChance = 95
 	}
+
+	fmt.Printf("STEALTH TEST: Base=%d Effective=%d\n",
+		player.Skills[33],
+		player.EffectiveSkill(33),
+	)
+
 	if rand.Intn(100) >= hideChance {
 		return &CommandResult{
 			Messages:      []string{"You fail to find a suitable hiding place."},
@@ -13734,6 +13946,7 @@ func (e *GameEngine) doSneak(ctx context.Context, player *Player, args []string)
 	if len(args) == 0 {
 		return &CommandResult{Messages: []string{"Sneak where?"}}
 	}
+
 	dir := strings.ToUpper(args[0])
 	dirMap := map[string]string{
 		"N": "N", "NORTH": "N", "S": "S", "SOUTH": "S",
@@ -13745,17 +13958,33 @@ func (e *GameEngine) doSneak(ctx context.Context, player *Player, args []string)
 	if mapped, ok := dirMap[dir]; ok {
 		dir = mapped
 	}
-	// Stealth check to stay hidden while moving
-	stealthSkill := player.Skills[33]
+
+	// Stealth check to stay hidden while moving.
+	stealthSkill := player.EffectiveSkill(33)
 	sneakChance := 30 + stealthSkill*5 + player.EffectiveStat(StatAgility)/10
 	if sneakChance > 90 {
 		sneakChance = 90
 	}
-	result := e.doMove(ctx, player, dir)
-	if rand.Intn(100) >= sneakChance {
+
+	roll := rand.Intn(100) + 1
+	success := roll <= sneakChance
+
+	result := e.doMove(ctx, player, dir, success)
+
+	// Sneak result.
+	if success {
+		result.Messages = append([]string{
+			fmt.Sprintf("[Sneak: %d%%, Roll: %d] Success!", sneakChance, roll),
+			"You remain hidden.",
+		}, result.Messages...)
+	} else {
 		player.Hidden = false
-		result.Messages = append(result.Messages, "You have been noticed!")
+		result.Messages = append([]string{
+			fmt.Sprintf("[Sneak: %d%%, Roll: %d] Failed!", sneakChance, roll),
+			"You have been noticed!",
+		}, result.Messages...)
 	}
+
 	return result
 }
 
@@ -15033,6 +15262,22 @@ func (e *GameEngine) examineRoomItem(player *Player, room *gameworld.Room, def *
 		result.RoomBroadcast,
 		sc.RoomMsgs...,
 	)
+
+	result.Messages = append(
+		result.Messages,
+		e.itemExamineStats(def)...,
+	)
+
+	if player.IsGM {
+		result.Messages = append(
+			result.Messages,
+			e.itemExamineTraits(
+				def,
+				ri.Traits,
+				ri.TraitExpirations,
+			)...,
+		)
+	}
 
 	return result
 }

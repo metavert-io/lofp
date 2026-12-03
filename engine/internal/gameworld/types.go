@@ -1,5 +1,7 @@
 package gameworld
 
+import "time"
+
 // Room represents a game room parsed from script files.
 type Room struct {
 	Number           int               `bson:"number" json:"number"`
@@ -15,7 +17,8 @@ type Room struct {
 	TrainingSkills   []TrainingDef     `bson:"trainingSkills,omitempty" json:"trainingSkills,omitempty"`
 	Region           int               `bson:"region,omitempty" json:"region,omitempty"`
 	Modifiers        []string          `bson:"modifiers" json:"modifiers"` // FORGE, LOOM, MINEA, etc.
-	Scripts          []ScriptBlock     `bson:"scripts" json:"scripts"`     // conditional blocks
+	Scripts          []ScriptBlock     `bson:"scripts" json:"scripts"`     // conditional
+	ResolvedMacros   []*ScriptMacro    `bson:"-" json:"-"`
 	SourceFile       string            `bson:"sourceFile" json:"sourceFile"`
 }
 
@@ -27,22 +30,23 @@ type ScriptMacro struct {
 
 // RoomItem is an item placed in a room via ITEM or PUT commands.
 type RoomItem struct {
-	Ref        int      `bson:"ref" json:"ref"`             // reference number 0-9
-	Archetype  int      `bson:"archetype" json:"archetype"` // item INUMBER
-	Adj1       int      `bson:"adj1,omitempty" json:"adj1,omitempty"`
-	Adj2       int      `bson:"adj2,omitempty" json:"adj2,omitempty"`
-	Adj3       int      `bson:"adj3,omitempty" json:"adj3,omitempty"`
-	Val1       int      `bson:"val1,omitempty" json:"val1,omitempty"`
-	Val2       int      `bson:"val2,omitempty" json:"val2,omitempty"`
-	Val3       int      `bson:"val3,omitempty" json:"val3,omitempty"`
-	Val4       int      `bson:"val4,omitempty" json:"val4,omitempty"`
-	Val5       int      `bson:"val5,omitempty" json:"val5,omitempty"`
-	State      string   `bson:"state,omitempty" json:"state,omitempty"`   // OPEN, CLOSED, LOCKED, etc.
-	Extend     string   `bson:"extend,omitempty" json:"extend,omitempty"` // extended description
-	PutIn      int      `bson:"putIn,omitempty" json:"putIn,omitempty"`   // if PUT, which ref it's inside
-	IsPut      bool     `bson:"isPut,omitempty" json:"isPut,omitempty"`
-	Traits     []string `bson:"traits,omitempty" json:"traits,omitempty"`
-	Identified bool     `bson:"identified,omitempty" json:"identified,omitempty"`
+	Ref              int                  `bson:"ref" json:"ref"`             // reference number 0-9
+	Archetype        int                  `bson:"archetype" json:"archetype"` // item INUMBER
+	Adj1             int                  `bson:"adj1,omitempty" json:"adj1,omitempty"`
+	Adj2             int                  `bson:"adj2,omitempty" json:"adj2,omitempty"`
+	Adj3             int                  `bson:"adj3,omitempty" json:"adj3,omitempty"`
+	Val1             int                  `bson:"val1,omitempty" json:"val1,omitempty"`
+	Val2             int                  `bson:"val2,omitempty" json:"val2,omitempty"`
+	Val3             int                  `bson:"val3,omitempty" json:"val3,omitempty"`
+	Val4             int                  `bson:"val4,omitempty" json:"val4,omitempty"`
+	Val5             int                  `bson:"val5,omitempty" json:"val5,omitempty"`
+	State            string               `bson:"state,omitempty" json:"state,omitempty"`   // OPEN, CLOSED, LOCKED, etc.
+	Extend           string               `bson:"extend,omitempty" json:"extend,omitempty"` // extended description
+	PutIn            int                  `bson:"putIn,omitempty" json:"putIn,omitempty"`   // if PUT, which ref it's inside
+	IsPut            bool                 `bson:"isPut,omitempty" json:"isPut,omitempty"`
+	Traits           []string             `bson:"traits,omitempty" json:"traits,omitempty"`
+	TraitExpirations map[string]time.Time `bson:"trait_expirations,omitempty" json:"trait_expirations,omitempty"`
+	Identified       bool                 `bson:"identified,omitempty" json:"identified,omitempty"`
 }
 
 // StoreItem represents a purchasable item in a shop room.
@@ -60,24 +64,25 @@ type TrainingDef struct {
 
 // ItemDef is an item archetype definition from INUMBER blocks.
 type ItemDef struct {
-	Number     int           `bson:"number" json:"number"` // INUMBER
-	NameID     int           `bson:"nameId" json:"nameId"` // NAME noun reference
-	Type       string        `bson:"type" json:"type"`     // SLASH_WEAPON, ARMOR, FOOD, etc.
-	Weight     int           `bson:"weight" json:"weight"`
-	Volume     int           `bson:"volume" json:"volume"`
-	Substance  string        `bson:"substance" json:"substance"`
-	Article    string        `bson:"article" json:"article"` // A, AN, THE, SOME
-	Parameter1 int           `bson:"parameter1" json:"parameter1"`
-	Parameter2 int           `bson:"parameter2" json:"parameter2"`
-	Parameter3 int           `bson:"parameter3" json:"parameter3"`
-	Container  string        `bson:"container,omitempty" json:"container,omitempty"`
-	Interior   int           `bson:"interior,omitempty" json:"interior,omitempty"`
-	WornSlot   string        `bson:"wornSlot,omitempty" json:"wornSlot,omitempty"`
-	Droppable  bool          `bson:"droppable,omitempty" json:"droppable,omitempty"`
-	Flags      []string      `bson:"flags" json:"flags"`
-	Traits     []string      `bson:"traits,omitempty" json:"traits,omitempty"`
-	Scripts    []ScriptBlock `bson:"scripts,omitempty" json:"scripts,omitempty"`
-	SourceFile string        `bson:"sourceFile" json:"sourceFile"`
+	Number         int            `bson:"number" json:"number"` // INUMBER
+	NameID         int            `bson:"nameId" json:"nameId"` // NAME noun reference
+	Type           string         `bson:"type" json:"type"`     // SLASH_WEAPON, ARMOR, FOOD, etc.
+	Weight         int            `bson:"weight" json:"weight"`
+	Volume         int            `bson:"volume" json:"volume"`
+	Substance      string         `bson:"substance" json:"substance"`
+	Article        string         `bson:"article" json:"article"` // A, AN, THE, SOME
+	Parameter1     int            `bson:"parameter1" json:"parameter1"`
+	Parameter2     int            `bson:"parameter2" json:"parameter2"`
+	Parameter3     int            `bson:"parameter3" json:"parameter3"`
+	Container      string         `bson:"container,omitempty" json:"container,omitempty"`
+	Interior       int            `bson:"interior,omitempty" json:"interior,omitempty"`
+	WornSlot       string         `bson:"wornSlot,omitempty" json:"wornSlot,omitempty"`
+	Droppable      bool           `bson:"droppable,omitempty" json:"droppable,omitempty"`
+	Flags          []string       `bson:"flags" json:"flags"`
+	Traits         []string       `bson:"traits,omitempty" json:"traits,omitempty"`
+	Scripts        []ScriptBlock  `bson:"scripts,omitempty" json:"scripts,omitempty"`
+	ResolvedMacros []*ScriptMacro `bson:"-" json:"-"`
+	SourceFile     string         `bson:"sourceFile" json:"sourceFile"`
 }
 
 // TraitDef is a reusable set of item script behaviors.

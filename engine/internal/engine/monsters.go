@@ -69,7 +69,7 @@ func newMonsterManager() *monsterManager {
 // one monster on the current 5-second generation tick.
 //
 // This is an experimental reconstruction based on historical play logs.
-func monsterSpawnChance(ticksSinceSpawn int) int {
+/*func monsterSpawnChance(ticksSinceSpawn int) int {
 	switch ticksSinceSpawn {
 	case 1:
 		return 0
@@ -79,6 +79,21 @@ func monsterSpawnChance(ticksSinceSpawn int) int {
 		return 30
 	case 4:
 		return 45
+	default:
+		return 0
+	}
+} */
+
+func monsterSpawnChance(ticksSinceSpawn int) int {
+	switch ticksSinceSpawn {
+	case 1:
+		return 0
+	case 2:
+		return 10
+	case 3:
+		return 25
+	case 4:
+		return 35
 	default:
 		return 0
 	}
@@ -1470,9 +1485,11 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 			if spell.StatusMsg != "" {
 				roomMsgs = append(
 					roomMsgs,
-					fmt.Sprintf(
+					formatStatusMsg(
 						spell.StatusMsg,
+						monsterName,
 						player.FirstName,
+						false,
 					),
 				)
 			} else {
@@ -1633,10 +1650,11 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 	if spell.StatusMsg != "" {
 		roomMsgs = append(
 			roomMsgs,
-			fmt.Sprintf(
+			formatStatusMsg(
 				spell.StatusMsg,
 				monsterName,
 				player.FirstName,
+				false,
 			),
 		)
 	} else {

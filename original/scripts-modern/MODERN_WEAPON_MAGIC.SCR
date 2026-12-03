@@ -261,3 +261,36 @@ TRAITDEF FLAMING_25
     ITEMVAL5 25
     ADJDEF 526
 ENDTRAIT
+
+;==============================================================================
+; BLADE SPELL TRAITS
+;==============================================================================
+;
+; Temporary elemental enchantments applied to non-magical blades.
+; Duration is managed by a timed status effect.
+; Upon expiration, the corresponding trait is removed from the weapon.
+;
+; ITEMVAL5 represents maximum additional elemental damage.
+; Unlike the original engine, ITEMVAL5 is not depleted with each swing.
+;==============================================================================
+
+TRAITDEF STORM_BLADE
+    POWER 3
+    ITEMVAL3 96
+    ITEMVAL5 15
+    ADJDEF 641
+ENDTRAIT
+
+TRAITDEF WINTER_BLADE
+    POWER 3
+    ITEMVAL3 97
+    ITEMVAL5 15
+    ADJDEF 166
+ENDTRAIT
+
+TRAITDEF INFERNO_BLADE
+    POWER 3
+    ITEMVAL3 98
+    ITEMVAL5 15
+    ADJDEF 526
+ENDTRAIT

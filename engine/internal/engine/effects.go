@@ -36,6 +36,8 @@ const (
 	InvisibilityEffect
 	HasteEffect
 	SlowEffect
+	StealthBuff
+	EnergyMaelstromEffect
 )
 
 type EffectSource int
@@ -53,6 +55,7 @@ const (
 	EffectRestrained
 	EffectUnconscious
 	EffectCharm
+	EffectStealthy
 )
 
 type StatEffect struct {

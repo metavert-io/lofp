@@ -80,6 +80,14 @@ func (e *GameEngine) weaponMagicStats(item *InventoryItem, def *gameworld.ItemDe
 		return 0, 0, 0
 	}
 
+	e.expireItemTraits(
+		&item.Traits,
+		&item.TraitExpirations,
+		&item.Adj1,
+		&item.Adj2,
+		&item.Adj3,
+	)
+
 	// Original values stored directly on this particular item.
 	val2 = item.Val2
 	val3 = item.Val3
@@ -155,7 +163,8 @@ func (e *GameEngine) weaponCritDamage(wielded *InventoryItem, weaponDef *gamewor
 
 	// Elemental crits (VAL3 2-18): chance-based extra damage
 	switch {
-	case val3 >= 2 && val3 <= 18:
+	case (val3 >= 2 && val3 <= 18) || (val3 >= 96 && val3 <= 98):
+
 		chance := 0
 		dmgType := ""
 
@@ -190,6 +199,14 @@ func (e *GameEngine) weaponCritDamage(wielded *InventoryItem, weaponDef *gamewor
 			chance, dmgType = 10, "cold"
 		case 18:
 			chance, dmgType = 10, "electric"
+		// Temporary blade spell enchantments.
+		case 96:
+			chance, dmgType = 50, "electric"
+		case 97:
+			chance, dmgType = 50, "cold"
+		case 98:
+			chance, dmgType = 50, "heat"
+
 		}
 
 		if chance > 0 && rand.Intn(100) < chance {
@@ -566,16 +583,24 @@ func (e *GameEngine) playerDefenseRating(player *Player) int {
 
 func playerArmorPercent(player *Player, items map[int]*gameworld.ItemDef) int {
 	total := 0
+
 	for _, worn := range player.Worn {
 		def := items[worn.Archetype]
 		if def != nil && def.Type == "ARMOR" {
 			total += def.Parameter1
-			total += worn.Val2 // magical armor bonus
+			total += worn.Val2
 		}
 	}
+
+	// Sum active defensive effects.
+	if _, ok := player.HasStatEffect(DefensiveBuff); ok {
+		total += player.EffectiveStat(DefensiveBuff)
+	}
+
 	if total > 85 {
 		total = 85
 	}
+
 	return total
 }
 
@@ -798,18 +823,11 @@ func (e *GameEngine) checkMagicWeapon(player *Player, wielded *InventoryItem, we
 	return true
 }
 
-func randomBodyPart(
-	bodyType string,
-	monsterParts []int,
-	partDefs map[int]*gameworld.BodyPartDef,
-	typeDefs map[string]*gameworld.BodyTypeDef,
-	specRank int,
-
-) *gameworld.BodyPartDef {
+func randomBodyPart(bodyType string, monsterParts []int, partDefs map[int]*gameworld.BodyPartDef, typeDefs map[string]*gameworld.BodyTypeDef, specRank int) *gameworld.BodyPartDef {
 
 	var ids []int
 
-	debug := true
+	debug := false
 
 	// Add standard anatomy for this body type.
 	if def, ok := typeDefs[strings.ToUpper(bodyType)]; ok {
