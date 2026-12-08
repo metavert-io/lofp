@@ -523,6 +523,13 @@ func playerAttackRating(player *Player, weaponDef *gameworld.ItemDef, offhand bo
 func playerAttackSkillLevel(player *Player, weaponDef *gameworld.ItemDef, offhand bool) int {
 	clawGrowth := player.EffectiveStat(ClawGrowth)
 
+	bonus := 0
+
+	// Divine Blessing — all combat skills
+	if effect, ok := player.HasStatEffect(WeaponSkillBuff); ok {
+		bonus += effect.Modifier
+	}
+
 	if weaponDef != nil {
 		skillID := weaponSkillForType(weaponDef.Type)
 		weaponSkill := player.Skills[skillID]
@@ -534,14 +541,23 @@ func playerAttackSkillLevel(player *Player, weaponDef *gameworld.ItemDef, offhan
 			}
 		}
 
-		return weaponSkill
+		// True Aim — missile weapons only
+		if weaponDef.Type == "BOW_WEAPON" ||
+			weaponDef.Type == "THROWN_WEAPON" {
+
+			if effect, ok := player.HasStatEffect(MissileSkillBuff); ok {
+				bonus += effect.Modifier
+			}
+		}
+
+		return weaponSkill + bonus
 	}
 
 	if player.WolfForm || clawGrowth > 0 {
-		return player.Skills[4]
+		return player.Skills[4] + bonus
 	}
 
-	return player.Skills[24]
+	return player.Skills[24] + bonus
 }
 
 func (e *GameEngine) playerDefenseRating(player *Player) int {
@@ -2794,7 +2810,7 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 		afterArmorDmg := dmg
 
 		if backstab {
-			dmg *= 2 + def.HideSkill/10
+			dmg = dmg*2 + def.HideSkill/10
 		}
 
 		if dmg <= 0 {
@@ -4534,7 +4550,7 @@ func (e *GameEngine) monsterCheckAggro(player *Player, roomNum int) {
 		name := FormatMonsterName(def, e.monAdjs)
 		article := articleFor(name, def.Unique)
 
-		if e.sendToPlayer != nil {
+		if e.sendToPlayer != nil && !inst.Hidden {
 			e.sendToPlayer(player.FirstName, []string{
 				fmt.Sprintf(
 					"%s%s stands erect and closes with you.",

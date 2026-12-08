@@ -2530,7 +2530,8 @@ func (e *GameEngine) ProcessPeriodicStatEffects(player *Player) []string {
 			effect.Source != EffectSourceDisease &&
 			effect.Source != EffectUnconscious &&
 			effect.Stat != FearEffect &&
-			effect.Stat != CharmEffect {
+			effect.Stat != CharmEffect &&
+			effect.Stat != RegenerationEffect {
 
 			active = append(active, effect)
 			continue
@@ -2538,6 +2539,51 @@ func (e *GameEngine) ProcessPeriodicStatEffects(player *Player) []string {
 
 		// Effect is not ready to tick yet.
 		if effect.ExpiresAt.After(now) {
+			active = append(active, effect)
+			continue
+		}
+
+		// --------------------------------------------------------
+		// Regeneration
+		// --------------------------------------------------------
+
+		if effect.Stat == RegenerationEffect {
+
+			if player.Dead {
+				continue
+			}
+
+			gain := max(1, player.Constitution/10)
+
+			player.BodyPoints = min(
+				player.MaxBodyPoints,
+				player.BodyPoints+gain,
+			)
+
+			effect.Ticks--
+
+			if effect.Ticks <= 0 {
+				messages = append(
+					messages,
+					"Your healing rate returns to normal.",
+				)
+
+				if e.localRoomBroadcast != nil {
+					e.localRoomBroadcast(
+						player.RoomNumber,
+						[]string{
+							fmt.Sprintf(
+								"%s's rate of healing returns to normal.",
+								player.FirstName,
+							),
+						},
+					)
+				}
+
+				continue
+			}
+
+			effect.ExpiresAt = now.Add(5 * time.Second)
 			active = append(active, effect)
 			continue
 		}
@@ -9588,6 +9634,10 @@ func statName(stat StatID) string {
 		return "Psionic Resistance"
 	case StunnedEffect:
 		return "Stunned"
+	case WeaponSkillBuff:
+		return "Weapon Skill"
+	case MissileSkillBuff:
+		return "Missile Skill"
 	default:
 		return "Unknown Stat"
 	}

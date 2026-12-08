@@ -41,6 +41,9 @@ const (
 	WizardsArmorEffect
 	MagicResistance
 	PsiResistance
+	RegenerationEffect
+	WeaponSkillBuff
+	MissileSkillBuff
 )
 
 type EffectSource int
