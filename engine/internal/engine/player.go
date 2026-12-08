@@ -445,7 +445,28 @@ func formatEffectiveStat(player *Player, stat StatID, base int) string {
 	return fmt.Sprintf("%d", effective)
 }
 
-func (p *Player) ApplyStatEffect(effectID int, source EffectSource, stat StatID, modifier int, duration time.Duration, ticks int) {
+func (p *Player) ApplyStatEffect(effectID int, source EffectSource, stat StatID, modifier int, duration time.Duration, ticks int) bool {
+
+	// Haste and Slow cancel each other.
+	switch stat {
+	case HasteBuff:
+		if _, ok := p.HasStatEffect(SlowDebuff); ok {
+			p.RemoveStatEffect(SlowDebuff)
+			return false
+		}
+
+	case SlowDebuff:
+		if _, ok := p.HasStatEffect(HasteBuff); ok {
+			p.RemoveStatEffect(HasteBuff)
+			return false
+		}
+	case SleepEffect:
+		p.Sleeping = true
+		p.Position = 2
+	case FlyBuff:
+		p.CanFly = true
+	}
+
 	expiresAt := time.Now().Add(duration)
 
 	for i := range p.ActiveStatEffects {
@@ -456,7 +477,7 @@ func (p *Player) ApplyStatEffect(effectID int, source EffectSource, stat StatID,
 			effect.Modifier = modifier
 			effect.ExpiresAt = expiresAt
 			effect.Ticks = ticks
-			return
+			return true
 		}
 	}
 
@@ -468,6 +489,8 @@ func (p *Player) ApplyStatEffect(effectID int, source EffectSource, stat StatID,
 		ExpiresAt: expiresAt,
 		Ticks:     ticks,
 	})
+
+	return true
 }
 
 func (p *Player) RemoveStatEffectsBySource(source EffectSource) bool {

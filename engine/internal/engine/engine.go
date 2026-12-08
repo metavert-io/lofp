@@ -890,6 +890,26 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 		}
 	}
 
+	// Sleeping players cannot perform actions.
+	if player.Sleeping {
+		verb := strings.ToUpper(strings.Fields(input)[0])
+
+		switch verb {
+		case "STATUS", "STAT",
+			"HEALTH", "DIAGNOSE",
+			"EXP", "EXPERIENCE",
+			"WHO", "QUIT", "HELP", "Q":
+			// Allowed while sleeping.
+
+		default:
+			return &CommandResult{
+				Messages: []string{
+					"You cannot do that while you are sleeping.",
+				},
+			}
+		}
+	}
+
 	// Stunned players can observe their condition, but cannot act.
 	if player.Stunned {
 		verb := strings.ToUpper(strings.Fields(input)[0])
@@ -958,6 +978,15 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 
 	// Handle speech
 	if strings.HasPrefix(input, "'") || strings.HasPrefix(input, "\"") {
+
+		if _, ok := player.HasStatEffect(SilenceEffect); ok {
+			return &CommandResult{
+				Messages: []string{
+					"You try to speak, but no sound emerges.",
+				},
+			}
+		}
+
 		msg := input[1:]
 		verb := "say"
 		thirdVerb := "says"
@@ -1674,10 +1703,13 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 		}
 
 		// Bare SEARCH: scan the area for hidden players
-		player.RoundTime = 5
-		player.RoundTimeExpiry = time.Now().Add(5 * time.Second)
+		rtSec := e.SetRoundTime(player, 5)
 
-		msgs := []string{"You search the area.", "[Round: 5 sec]"}
+		msgs := []string{
+			"You search the area.",
+			fmt.Sprintf("[Round: %d sec]", rtSec),
+		}
+
 		perceptionCheck := player.EffectiveStat(StatPerception) + player.EffectiveSkill(33)*5 // Stealth skill helps detection
 		var revealed []string
 		if e.sessions != nil {
@@ -2136,7 +2168,20 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 			RoomBroadcast: []string{fmt.Sprintf("%s seems to meld into the rock.", player.FirstName)},
 		}
 	case "CALL":
-		return &CommandResult{Messages: []string{"[Aelfen familiar coming soon.]"}} // TODO: call woodland creature
+		if player.Race != RaceAelfen {
+			return &CommandResult{
+				Messages: []string{"You do not possess that ability."},
+			}
+		}
+
+		spell := FindSpellByID(504)
+		if spell == nil {
+			return &CommandResult{
+				Messages: []string{"Nothing answers your call."},
+			}
+		}
+
+		return e.castSummonSpell(player, spell, nil)
 	case "TRANSFORM":
 		if player.Race != RaceWolfling {
 			return &CommandResult{
@@ -2144,7 +2189,7 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 			}
 		}
 
-		player.RoundTimeExpiry = time.Now().Add(7 * time.Second)
+		rtSec := e.SetRoundTime(player, 7)
 
 		// Transforming breaks any physical/magical restraint.
 		player.RemoveStatEffect(RestrainedEffect)
@@ -2158,7 +2203,7 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 			return &CommandResult{
 				Messages: []string{
 					"You howl in pain as your body undergoes a metamorphosis and resumes humanoid form.",
-					"[Round: 7 sec]",
+					fmt.Sprintf("[Round: %d sec]", rtSec),
 				},
 				RoomBroadcast: []string{
 					fmt.Sprintf(
@@ -2445,6 +2490,22 @@ func (e *GameEngine) UpdatePlayerTimers(player *Player) []string {
 		e.RemoveExpiredStatEffects(player)...,
 	)
 
+	// Chance to break magical sleep.
+	if player.Sleeping {
+		if _, ok := player.HasStatEffect(SleepEffect); ok {
+
+			// Base 5% + 2% per Combat Maneuvering rank.
+			wakeChance := min(50, 5+player.Skills[10]*2)
+			roll := rand.Intn(100) + 1
+
+			if roll <= wakeChance {
+				player.RemoveStatEffect(SleepEffect)
+				player.Sleeping = false
+				messages = append(messages, "You wake up.")
+			}
+		}
+	}
+
 	// Later:
 	// messages = append(messages, e.RemoveExpiredResistances(player)...)
 	// messages = append(messages, e.RemoveExpiredConditions(player)...)
@@ -2550,6 +2611,11 @@ func (e *GameEngine) ProcessPeriodicStatEffects(player *Player) []string {
 							"The pain snaps you out of the charm.",
 						)
 					}
+					if player.RemoveStatEffect(SleepEffect) {
+						messages = append(messages, "You Awaken!")
+						player.Sleeping = false
+					}
+
 				}
 
 				if player.BodyPoints < 0 {
@@ -2764,6 +2830,18 @@ func (e *GameEngine) RemoveExpiredStatEffects(player *Player) []string {
 		if effect.Stat == StunnedEffect {
 			player.Stunned = false
 			messages = append(messages, "You are no longer stunned.")
+			continue
+		}
+
+		if effect.Stat == SleepEffect {
+			player.Sleeping = false
+			messages = append(messages, "You wake up.")
+			continue
+		}
+
+		if effect.Stat == FlyBuff {
+			player.CanFly = false
+			messages = append(messages, "You lose the ability to fly.")
 			continue
 		}
 
@@ -3566,6 +3644,7 @@ func (e *GameEngine) spawnForRoomOnEntry(roomNum int) {
 		DefenseBonus:    monsterPsiDefenseBonus(def.Disciplines),
 		TargetMonsterID: -1,
 		Mana:            def.Mana,
+		Hidden:          def.HideSkill > 0 && rand.Intn(100) < def.HideSkill,
 	}
 
 	idx := len(mm.instances)
@@ -3780,7 +3859,7 @@ func (e *GameEngine) itemExamineStats(def *gameworld.ItemDef) []string {
 		))
 	}
 
-	if def.Weight > 0 {
+	if def.Weight > 0 && def.Weight != 1000 {
 		msgs = append(msgs, fmt.Sprintf(
 			"Weight: %d",
 			def.Weight,
@@ -4993,8 +5072,8 @@ func (e *GameEngine) findMonsterInRoomEx(player *Player, target string, includeD
 
 	for i := range monsters {
 
-		// Invisible monsters cannot be directly targeted.
-		if monsters[i].HasStatEffect(InvisibilityEffect) {
+		// Hidden and invisible monsters cannot be directly targeted.
+		if monsters[i].Hidden || monsters[i].HasStatEffect(InvisibilityEffect) {
 			continue
 		}
 
@@ -6095,7 +6174,7 @@ func (e *GameEngine) doRerollStats(ctx context.Context, player *Player, args []s
 		stats := rollStatsForRace(player.Race)
 		player.PendingStatReroll = &stats
 
-		player.RoundTimeExpiry = time.Now().Add(5 * time.Second)
+		e.SetRoundTime(player, 5)
 
 		return &CommandResult{
 			Messages: []string{
@@ -6298,6 +6377,25 @@ func (e *GameEngine) breakCommandedFollowers(player *Player, roomNum int) []stri
 	}
 
 	return messages
+}
+
+func (e *GameEngine) SetRoundTime(player *Player, seconds int) int {
+
+	_, hasHaste := player.HasStatEffect(HasteBuff)
+	_, hasSlow := player.HasStatEffect(SlowDebuff)
+
+	if hasHaste && !hasSlow {
+		seconds /= 2
+	} else if hasSlow && !hasHaste {
+		seconds *= 2
+	}
+
+	seconds = max(1, seconds)
+
+	player.RoundTime = seconds
+	player.RoundTimeExpiry = time.Now().Add(time.Duration(seconds) * time.Second)
+
+	return seconds
 }
 
 // doItemInteraction handles verbs like PULL, PUSH, TURN, RUB, TAP, TOUCH, SEARCH, DIG.
@@ -9480,6 +9578,16 @@ func statName(stat StatID) string {
 		return "Defense"
 	case StealthBuff:
 		return "Stealth"
+	case FlyBuff:
+		return "Flying"
+	case WizardsArmorEffect:
+		return "Wizards Armor"
+	case MagicResistance:
+		return "Magic Resistance"
+	case PsiResistance:
+		return "Psionic Resistance"
+	case StunnedEffect:
+		return "Stunned"
 	default:
 		return "Unknown Stat"
 	}
@@ -9763,8 +9871,7 @@ func (e *GameEngine) doWield(ctx context.Context, player *Player, args []string)
 			// WIELD roundtime:
 			// 5 seconds base, reduced 1 second per rank
 			// of Combat Maneuvering (minimum 1 second).
-			player.RoundTimeExpiry =
-				time.Now().Add(time.Duration(wieldRoundTime(player)) * time.Second)
+			e.SetRoundTime(player, wieldRoundTime(player))
 
 			return result
 		}
@@ -10030,8 +10137,8 @@ func (e *GameEngine) doWield(ctx context.Context, player *Player, args []string)
 		// WIELD roundtime:
 		// 5 seconds base, reduced 1 second per rank
 		// of Combat Maneuvering (minimum 1 second).
-		rtSeconds := wieldRoundTime(player)
-		player.RoundTimeExpiry = time.Now().Add(time.Duration(rtSeconds) * time.Second)
+		rtSeconds := e.SetRoundTime(player, wieldRoundTime(player))
+
 		result.Messages = append(result.Messages, fmt.Sprintf("[Round: %d sec]", rtSeconds))
 		return result
 	}
@@ -10289,8 +10396,8 @@ func (e *GameEngine) doUnwield(ctx context.Context, player *Player, args []strin
 	// UNWIELD roundtime:
 	// 5 seconds base, reduced 1 second per rank
 	// of Combat Maneuvering (minimum 1 second).
-	rtSeconds := wieldRoundTime(player)
-	player.RoundTimeExpiry = time.Now().Add(time.Duration(rtSeconds) * time.Second)
+	rtSeconds := e.SetRoundTime(player, wieldRoundTime(player))
+
 	result.Messages = append(result.Messages, fmt.Sprintf("[Round: %d sec]", rtSeconds))
 
 	return result
@@ -11217,9 +11324,14 @@ func (e *GameEngine) doContact(player *Player, args []string, rawInput string) *
 	if text == "" {
 		return &CommandResult{Messages: []string{"Contact whom with what message?"}}
 	}
-	player.RoundTimeExpiry = time.Now().Add(2 * time.Second)
+
+	rtSec := e.SetRoundTime(player, 2)
+
 	return &CommandResult{
-		Messages:      []string{fmt.Sprintf("You contact %s with your thoughts.", found.FirstName), "[Round: 2 sec]"},
+		Messages: []string{
+			fmt.Sprintf("You contact %s with your thoughts.", found.FirstName),
+			fmt.Sprintf("[Round: %d sec]", rtSec),
+		},
 		WhisperTarget: found.FirstName,
 		WhisperMsg:    fmt.Sprintf("You feel the touch of %s's mind: \"%s\"", player.FirstName, text),
 	}
@@ -11292,11 +11404,12 @@ func (e *GameEngine) doChant(ctx context.Context, player *Player, args []string)
 		// Consume the scroll
 		player.Inventory = append(player.Inventory[:i], player.Inventory[i+1:]...)
 
-		// Prepare the spell — match the field name used by doPrepareSpell
-		player.PreparedSpell = spellNum // ← adjust field name to match your Player struct
+		// Prepare the spell.
+		player.PreparedSpell = spellNum
 
-		player.RoundTimeExpiry = time.Now().Add(3 * time.Second)
+		e.SetRoundTime(player, 3)
 		e.SavePlayer(ctx, player)
+
 		return &CommandResult{
 			Messages: []string{
 				fmt.Sprintf("As you chant %s, it crumbles into dust...", fullName),
@@ -11474,8 +11587,8 @@ func (e *GameEngine) doBreakFree(ctx context.Context, player *Player) *CommandRe
 	}
 	*/
 
-	// BREAK FREE always incurs 5 seconds of roundtime.
-	player.RoundTimeExpiry = time.Now().Add(5 * time.Second)
+	// BREAK FREE has a base round time of 5 seconds.
+	rtSec := e.SetRoundTime(player, 5)
 
 	// Combat Maneuvering:
 	// 2% chance per rank to break free.
@@ -11492,7 +11605,7 @@ func (e *GameEngine) doBreakFree(ctx context.Context, player *Player) *CommandRe
 					chance,
 				),
 				"You struggle against your restraints but fail to break free.",
-				"[Round: 5 sec]",
+				fmt.Sprintf("[Round: %d sec]", rtSec),
 			},
 			RoomBroadcast: []string{
 				fmt.Sprintf(
@@ -13909,9 +14022,7 @@ func (e *GameEngine) doHide(ctx context.Context, player *Player) *CommandResult 
 		return &CommandResult{Messages: []string{"You can't hide while in combat!"}}
 	}
 
-	player.RoundTimeExpiry = time.Now().Add(
-		time.Duration(5) * time.Second,
-	)
+	rtSec := e.SetRoundTime(player, 5)
 
 	// Stealth skill check: base 25% + stealth*5 + AGI/10
 	stealthSkill := player.EffectiveSkill(33)
@@ -13927,15 +14038,27 @@ func (e *GameEngine) doHide(ctx context.Context, player *Player) *CommandResult 
 
 	if rand.Intn(100) >= hideChance {
 		return &CommandResult{
-			Messages:      []string{"You fail to find a suitable hiding place."},
-			RoomBroadcast: []string{fmt.Sprintf("%s looks around nervously.", e.playerDisplayName(player))},
+			Messages: []string{
+				"You fail to find a suitable hiding place.",
+				fmt.Sprintf("[Round: %d sec]", rtSec),
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf("%s looks around nervously.", e.playerDisplayName(player)),
+			},
 		}
 	}
+
 	player.Hidden = true
 	e.SavePlayer(ctx, player)
+
 	return &CommandResult{
-		Messages:      []string{"You slip into hiding."},
-		RoomBroadcast: []string{fmt.Sprintf("%s fades into the shadows.", e.playerDisplayName(player))},
+		Messages: []string{
+			"You slip into hiding.",
+			fmt.Sprintf("[Round: %d sec]", rtSec),
+		},
+		RoomBroadcast: []string{
+			fmt.Sprintf("%s fades into the shadows.", e.playerDisplayName(player)),
+		},
 	}
 }
 
@@ -15747,10 +15870,7 @@ func (e *GameEngine) doMold(ctx context.Context, player *Player, args []string) 
 			}
 		}
 
-		const rtSec = 10
-
-		player.RoundTimeExpiry = time.Now().Add(rtSec * time.Second)
-		player.RoundTime = rtSec
+		rtSec := e.SetRoundTime(player, 10)
 
 		// A gem may only be molded once.
 		// The attempt is consumed regardless of success or failure.
@@ -15773,7 +15893,7 @@ func (e *GameEngine) doMold(ctx context.Context, player *Player, args []string) 
 						"As you mold %s, a flaw spreads through the stone and it crumbles apart!",
 						itemName,
 					),
-					fmt.Sprintf("[Round: %d sec]", player.RoundTime),
+					fmt.Sprintf("[Round: %d sec]", rtSec),
 				},
 				RoomBroadcast: []string{
 					fmt.Sprintf(
@@ -15796,7 +15916,7 @@ func (e *GameEngine) doMold(ctx context.Context, player *Player, args []string) 
 						"You carefully mold %s, but are unable to improve it.",
 						itemName,
 					),
-					fmt.Sprintf("[Round: %d sec]", player.RoundTime),
+					fmt.Sprintf("[Round: %d sec]", rtSec),
 				},
 				RoomBroadcast: []string{
 					fmt.Sprintf(
@@ -16105,10 +16225,7 @@ func (e *GameEngine) doSkin(ctx context.Context, player *Player, args []string) 
 		displayName := FormatMonsterName(def, e.monAdjs)
 
 		// Use the monster's XP calculation as its skinning difficulty.
-		baseXP := def.Body +
-			def.Attack1/5 +
-			def.Defense/5 +
-			def.Armor/2
+		baseXP := monsterBaseXP(def)
 
 		// LOFP-style skill check:
 		// 25% base + 5% per skill rank,
@@ -16125,11 +16242,8 @@ func (e *GameEngine) doSkin(ctx context.Context, player *Player, args []string) 
 
 		skinRoll := rand.Intn(100) + 1
 
-		// Every valid skinning attempt takes 5 seconds.
-		player.RoundTimeExpiry = time.Now().Add(
-			5 * time.Second,
-		)
-		player.RoundTime = 5
+		// Every valid skinning attempt has a base round time of 5 seconds.
+		e.SetRoundTime(player, 5)
 
 		// A skinning attempt consumes the corpse whether
 		// it succeeds or fails.
@@ -16145,7 +16259,7 @@ func (e *GameEngine) doSkin(ctx context.Context, player *Player, args []string) 
 			return &CommandResult{
 				Messages: []string{
 					"You fail to salvage an intact specimen.",
-					"[Round: 5 sec]",
+					fmt.Sprintf("[Round: %d sec]", player.RoundTime),
 				},
 				RoomBroadcast: []string{
 					fmt.Sprintf(
@@ -16239,6 +16353,8 @@ func (e *GameEngine) doSkin(ctx context.Context, player *Player, args []string) 
 			)
 		}
 
+		skinMsgs = append(skinMsgs, fmt.Sprintf("[Round: %d sec]", player.RoundTime))
+
 		// Award XP only when skinning actually produces
 		// an intact specimen.
 		if gotSpecimen {
@@ -16252,11 +16368,6 @@ func (e *GameEngine) doSkin(ctx context.Context, player *Player, args []string) 
 				xpMsgs...,
 			)
 		}
-
-		skinMsgs = append(
-			skinMsgs,
-			"[Round: 5 sec]",
-		)
 
 		e.SavePlayer(ctx, player)
 
@@ -16460,21 +16571,32 @@ func (e *GameEngine) doDisarm(ctx context.Context, player *Player, args []string
 		}
 		roll := rand.Intn(100) + 1
 
-		// Apply round time (5 seconds)
-		player.RoundTimeExpiry = time.Now().Add(5 * time.Second)
+		// Apply round time (5 seconds base).
+		rtSec := e.SetRoundTime(player, 5)
 
 		if roll <= successChance {
 			// Success — remove the trap
 			room.Items[i].Val4 = 0
 			e.notifyRoomChange(RoomChange{RoomNumber: player.RoomNumber, Type: "item_update", ItemRef: ri.Ref, Item: &room.Items[i]})
+
 			return &CommandResult{
-				Messages:      []string{fmt.Sprintf("[Success: %d%%, Roll: %d] Success!", successChance, roll), "You carefully disarm the trap."},
-				RoomBroadcast: []string{fmt.Sprintf("%s carefully disarms a trap.", e.playerDisplayName(player))},
+				Messages: []string{
+					fmt.Sprintf("[Success: %d%%, Roll: %d] Success!", successChance, roll),
+					"You carefully disarm the trap.",
+					fmt.Sprintf("[Round: %d sec]", rtSec),
+				},
+				RoomBroadcast: []string{
+					fmt.Sprintf("%s carefully disarms a trap.", e.playerDisplayName(player)),
+				},
 			}
 		}
 
 		// Failure — optionally trigger the trap
-		msgs := []string{fmt.Sprintf("[Success: %d%%, Roll: %d] Failure.", successChance, roll), "You are unable to disarm the trap."}
+		msgs := []string{
+			fmt.Sprintf("[Success: %d%%, Roll: %d] Failure.", successChance, roll),
+			"You are unable to disarm the trap.",
+		}
+
 		// Critical failure (roll > 90): trigger the trap
 		if roll > 90 {
 			trapMsgs := e.checkTrap(player, &room.Items[i])
@@ -16484,9 +16606,13 @@ func (e *GameEngine) doDisarm(ctx context.Context, player *Player, args []string
 				e.notifyRoomChange(RoomChange{RoomNumber: player.RoomNumber, Type: "item_update", ItemRef: ri.Ref, Item: &room.Items[i]})
 			}
 		}
+
+		msgs = append(msgs, fmt.Sprintf("[Round: %d sec]", rtSec))
+
 		return &CommandResult{Messages: msgs}
 	}
 	return &CommandResult{Messages: []string{"You don't see that here."}}
+
 }
 
 // ---- TURN command (book page-turning) ----

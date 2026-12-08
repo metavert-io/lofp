@@ -210,8 +210,8 @@ func (e *GameEngine) doPreparePsi(player *Player, args []string) *CommandResult 
 			RoomBroadcast: []string{fmt.Sprintf("%s concentrates intently.", e.playerDisplayName(player))},
 		}
 		if disc.RoundSec > 0 {
-			player.RoundTimeExpiry = time.Now().Add(time.Duration(disc.RoundSec) * time.Second)
-			result.Messages = append(result.Messages, fmt.Sprintf(" [Round: %d sec]", disc.RoundSec))
+			rtSec := e.SetRoundTime(player, disc.RoundSec)
+			result.Messages = append(result.Messages, fmt.Sprintf(" [Round: %d sec]", rtSec))
 		}
 		return result
 	}
@@ -219,7 +219,7 @@ func (e *GameEngine) doPreparePsi(player *Player, args []string) *CommandResult 
 	// Offensive/utility powers that need a target: prepare for PROJECT
 	player.PreparedPsi = disc.ID
 	if disc.RoundSec > 0 {
-		player.RoundTimeExpiry = time.Now().Add(time.Duration(disc.RoundSec) * time.Second)
+		e.SetRoundTime(player, disc.RoundSec)
 	}
 
 	return &CommandResult{
@@ -492,11 +492,8 @@ func (e *GameEngine) doProjectPsi(ctx context.Context, player *Player, args []st
 	result.Messages = withReveal(result.Messages)
 
 	if disc.RoundSec > 0 {
-		player.RoundTimeExpiry = time.Now().Add(
-			time.Duration(disc.RoundSec) * time.Second,
-		)
+		e.SetRoundTime(player, disc.RoundSec)
 	}
-
 	e.SavePlayer(ctx, player)
 
 	return result
@@ -594,7 +591,7 @@ func (e *GameEngine) projectDamage(player *Player, disc *PsiDiscipline, args []s
 		}
 	}
 
-	damageResult := e.damageMonster(player, inst.ID, dmg, false)
+	damageResult := e.damageMonster(player, inst.ID, dmg, false, false)
 	killed := damageResult.Killed
 
 	if killed {

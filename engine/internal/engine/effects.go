@@ -34,10 +34,13 @@ const (
 	CharmEffect
 	ResistWeatherEffect
 	InvisibilityEffect
-	HasteEffect
-	SlowEffect
 	StealthBuff
 	EnergyMaelstromEffect
+	SilenceEffect
+	FlyBuff
+	WizardsArmorEffect
+	MagicResistance
+	PsiResistance
 )
 
 type EffectSource int

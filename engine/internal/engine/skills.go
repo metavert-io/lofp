@@ -298,8 +298,8 @@ func (e *GameEngine) doTend(ctx context.Context, player *Player, args []string) 
 		target.Bleeding = false
 	}
 
-	// 5 second round timer
-	player.RoundTimeExpiry = time.Now().Add(5 * time.Second)
+	// 5-second base round time.
+	e.SetRoundTime(player, 5)
 
 	e.SavePlayer(ctx, player)
 	if target != player {
@@ -652,9 +652,8 @@ func (e *GameEngine) doPick(ctx context.Context, player *Player, args []string) 
 		)
 	}
 
-	// Every attempt takes 5 seconds.
-	player.RoundTimeExpiry = time.Now().Add(5 * time.Second)
-
+	// Every attempt has a base round time of 5 seconds.
+	e.SetRoundTime(player, 5)
 	result := &CommandResult{}
 
 	// ------------------------------------------------------------

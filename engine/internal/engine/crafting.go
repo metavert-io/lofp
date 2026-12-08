@@ -52,227 +52,6 @@ var mineOreTable = []mineOreDef{
 	{1371, 169, "C", 400, 0}, // iron
 }
 
-// ---- MINING ----
-/*
-func (e *GameEngine) doMineReal(ctx context.Context, player *Player) *CommandResult {
-
-	if player.RoundTimeExpiry.After(time.Now()) {
-		remaining := int(time.Until(player.RoundTimeExpiry).Seconds()) + 1
-
-		return &CommandResult{
-			Messages: []string{
-				fmt.Sprintf("[Wait %d seconds...]", remaining),
-			},
-			PlayerState: player,
-		}
-	}
-
-	room := e.rooms[player.RoomNumber]
-	if room == nil {
-		return &CommandResult{Messages: []string{"You can't mine here."}}
-	}
-
-	// Determine mine grade
-	grade := ""
-	if containsModifier(room.Modifiers, "MINEA") {
-		grade = "A"
-	} else if containsModifier(room.Modifiers, "MINEB") {
-		grade = "B"
-	} else if containsModifier(room.Modifiers, "MINEC") {
-		grade = "C"
-	}
-	if grade == "" {
-		return &CommandResult{Messages: []string{"There is nothing to mine here."}}
-	}
-
-	// Check for mining tool (wielded or in inventory)
-	isMiningTool := func(def *gameworld.ItemDef) bool {
-		if def == nil {
-			return false
-		}
-		noun := strings.ToLower(e.nouns[def.NameID])
-		return noun == "pickaxe" || noun == "pick-axe" || noun == "hammer" || noun == "shovel" || def.Type == "MINETOOL"
-	}
-	hasTool := false
-	if player.Wielded != nil && isMiningTool(e.items[player.Wielded.Archetype]) {
-		hasTool = true
-	}
-	if !hasTool {
-		for _, ii := range player.Inventory {
-			if isMiningTool(e.items[ii.Archetype]) {
-				hasTool = true
-				break
-			}
-		}
-	}
-	if !hasTool {
-		return &CommandResult{Messages: []string{"You need a mining tool (pickaxe, hammer, or shovel) to mine."}}
-	}
-
-	// Mining skill check
-	miningSkill := player.Skills[35]
-	if miningSkill < 1 {
-		return &CommandResult{Messages: []string{"You have no training in Mining."}}
-	}
-
-	// A legitimate mining attempt takes 10 seconds,
-	// whether or not useful ore is found.
-	player.RoundTimeExpiry = time.Now().Add(10 * time.Second)
-
-	// Success chance: base 30% + mining*5 + STR/10
-	chance := 30 + miningSkill*5 + player.EffectiveStat(StatStrength)/10
-	if chance > 90 {
-		chance = 90
-	}
-
-	player.Fatigue -= 2
-	if player.Fatigue < 0 {
-		player.Fatigue = 0
-	}
-
-	if rand.Intn(100) >= chance {
-		e.SavePlayer(ctx, player)
-		return &CommandResult{
-			Messages: []string{
-				"You swing at the rock face but find nothing useful.",
-				"[Round: 10 sec]",
-			},
-			RoomBroadcast: []string{fmt.Sprintf("%s swings a mining tool at the rock.", player.FirstName)},
-		}
-	}
-
-	// Pick ore type and metal adjective based on grade
-	// Grade A: iron/steel metals, Grade B: copper/bronze, Grade C: tin/copper
-	type metalChoice struct {
-		adj    int
-		name   string
-		weight int
-	}
-	var metals []metalChoice
-	switch grade {
-	case "A":
-		metals = []metalChoice{
-			{e.adjByName("iron"), "iron", 40},
-			{e.adjByName("steel"), "steel", 20},
-			{e.adjByName("bronze"), "bronze", 25},
-			{e.adjByName("copper"), "copper", 15},
-		}
-	case "B":
-		metals = []metalChoice{
-			{e.adjByName("copper"), "copper", 40},
-			{e.adjByName("bronze"), "bronze", 30},
-			{e.adjByName("iron"), "iron", 20},
-			{e.adjByName("tin"), "tin", 10},
-		}
-	default: // C
-		metals = []metalChoice{
-			{e.adjByName("copper"), "copper", 40},
-			{e.adjByName("tin"), "tin", 35},
-			{e.adjByName("iron"), "iron", 25},
-		}
-	}
-	// Weighted random selection
-	totalWeight := 0
-	for _, m := range metals {
-		totalWeight += m.weight
-	}
-	pick := rand.Intn(totalWeight)
-	chosenAdj := 0
-	for _, m := range metals {
-		pick -= m.weight
-		if pick < 0 {
-			chosenAdj = m.adj
-			break
-		}
-	}
-
-	// Find ore item archetype
-	oreArch := 1369
-	oreDef := e.items[oreArch]
-	if oreDef == nil {
-		for num, def := range e.items {
-			if def.Type == "ORE" {
-				oreArch = num
-				oreDef = def
-				break
-			}
-		}
-	}
-
-	if oreDef == nil {
-		return &CommandResult{Messages: []string{
-			"You chip away at the rock but find nothing.",
-			"[Round: 10 sec]",
-		}, PlayerState: player}
-	}
-
-	// Purity based on grade: A=50-100, B=30-70, C=10-40
-	purity := 0
-	switch grade {
-	case "A":
-		purity = 50 + rand.Intn(51)
-	case "B":
-		purity = 30 + rand.Intn(41)
-	case "C":
-		purity = 10 + rand.Intn(31)
-	}
-
-	ore := InventoryItem{
-		Archetype: oreArch,
-		Adj1:      chosenAdj, // metal type adjective
-		Val3:      purity,
-	}
-	player.Inventory = append(player.Inventory, ore)
-
-	// Successful mining earns experience.
-	xpMsgs := e.awardExperience(player, 50)
-
-	e.SavePlayer(ctx, player)
-
-	qualityDesc := "poor"
-	if purity > 70 {
-		qualityDesc = "excellent"
-	} else if purity > 50 {
-		qualityDesc = "good"
-	} else if purity > 30 {
-		qualityDesc = "fair"
-	}
-
-	displayName := e.formatItemName(
-		oreDef,
-		ore.Adj1,
-		ore.Adj2,
-		ore.Adj3,
-	)
-
-	messages := []string{
-		fmt.Sprintf(
-			"You chip away at the rock and extract some %s looking %s!",
-			qualityDesc,
-			displayName,
-		),
-	}
-
-	messages = append(messages, xpMsgs...)
-
-	messages = append(
-		messages,
-		"[Round: 10 sec]",
-	)
-
-	return &CommandResult{
-		Messages: messages,
-		RoomBroadcast: []string{
-			fmt.Sprintf(
-				"%s mines some ore from the rock.",
-				player.FirstName,
-			),
-		},
-		PlayerState: player,
-	}
-}
-*/
-
 func (e *GameEngine) doMineReal(ctx context.Context, player *Player) *CommandResult {
 
 	if player.RoundTimeExpiry.After(time.Now()) {
@@ -374,8 +153,8 @@ func (e *GameEngine) doMineReal(ctx context.Context, player *Player) *CommandRes
 		}
 	}
 
-	// Every legitimate mining attempt takes 10 seconds.
-	player.RoundTimeExpiry = time.Now().Add(10 * time.Second)
+	// Every legitimate mining attempt has a base round time of 10 seconds.
+	rtSeconds := e.SetRoundTime(player, 10)
 
 	// Success chance is kept in its own helper so combat,
 	// fatigue, tools, room difficulty, etc. can be added later.
@@ -397,7 +176,7 @@ func (e *GameEngine) doMineReal(ctx context.Context, player *Player) *CommandRes
 		return &CommandResult{
 			Messages: []string{
 				"You swing at the rock face but find nothing useful.",
-				"[Round: 10 sec]",
+				fmt.Sprintf("[Round: %d sec]", rtSeconds),
 			},
 			RoomBroadcast: []string{
 				fmt.Sprintf(
@@ -476,12 +255,11 @@ func (e *GameEngine) doMineReal(ctx context.Context, player *Player) *CommandRes
 		return &CommandResult{
 			Messages: []string{
 				"You chip away at the rock but find nothing useful.",
-				"[Round: 10 sec]",
+				fmt.Sprintf("[Round: %d sec]", rtSeconds),
 			},
 			PlayerState: player,
 		}
 	}
-
 	// ------------------------------------------------------------
 	// SELECT A MINEDEF
 	// ------------------------------------------------------------
@@ -507,7 +285,7 @@ func (e *GameEngine) doMineReal(ctx context.Context, player *Player) *CommandRes
 		return &CommandResult{
 			Messages: []string{
 				"You chip away at the rock but find nothing useful.",
-				"[Round: 10 sec]",
+				fmt.Sprintf("[Round: %d sec]", rtSeconds),
 			},
 			PlayerState: player,
 		}
@@ -639,7 +417,7 @@ func (e *GameEngine) doMineReal(ctx context.Context, player *Player) *CommandRes
 
 	messages = append(
 		messages,
-		"[Round: 10 sec]",
+		fmt.Sprintf("[Round: %d sec]", rtSeconds),
 	)
 
 	return &CommandResult{
@@ -878,13 +656,10 @@ func (e *GameEngine) doSmelt(ctx context.Context, player *Player, args []string)
 			continue
 		}
 
-		const rtSec = 10
-
-		// A real smelting attempt takes 10 seconds,
+		// A real smelting attempt has a base round time of 10 seconds,
 		// whether it succeeds or fails.
-		player.RoundTimeExpiry = time.Now().Add(
-			time.Duration(rtSec) * time.Second,
-		)
+		rtSec := e.SetRoundTime(player, 10)
+
 		player.RoundTime = rtSec
 
 		// VAL3 is ore purity and therefore the base chance
@@ -1301,30 +1076,40 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 
 		player.CraftingMetal = metal
 		player.CraftingStep = 2
-		player.RoundTimeExpiry = time.Now().Add(15 * time.Second)
-		player.RoundTime = 15
+		rtSec := e.SetRoundTime(player, 15)
 		e.SavePlayer(ctx, player)
 
 		return &CommandResult{
-			Messages:      []string{fmt.Sprintf("You place some %s metal into a mold in the forge and heat it until it is roughly the shape you desire.", metal)},
-			RoomBroadcast: []string{fmt.Sprintf("%s works diligently at the forge.", player.FirstName)},
-			PlayerState:   player,
+			Messages: []string{
+				fmt.Sprintf("You place some %s metal into a mold in the forge and heat it until it is roughly the shape you desire.", metal),
+				fmt.Sprintf("[Round: %d sec]", rtSec),
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf("%s works diligently at the forge.", player.FirstName),
+			},
+			PlayerState: player,
 		}
+
 	case 2: // Heated → Hammer
 		player.CraftingStep = 3
-		player.RoundTimeExpiry = time.Now().Add(15 * time.Second)
-		player.RoundTime = 15
+		rtSec := e.SetRoundTime(player, 15)
 		e.SavePlayer(ctx, player)
 
 		return &CommandResult{
-			Messages:      []string{fmt.Sprintf("You remove the %s metal from the forge and begin to hammer it into shape on the anvil.", player.CraftingMetal)},
-			RoomBroadcast: []string{fmt.Sprintf("%s works diligently at the forge.", player.FirstName)},
-			PlayerState:   player,
+			Messages: []string{
+				fmt.Sprintf("You remove the %s metal from the forge and begin to hammer it into shape on the anvil.", player.CraftingMetal),
+				fmt.Sprintf("[Round: %d sec]", rtSec),
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf("%s works diligently at the forge.", player.FirstName),
+			},
+			PlayerState: player,
 		}
 
 	case 3: // Hammered → Quench (skill check)
 		smithSkill := player.Skills[8]
 		baseChance, _ := metalDifficulty(player.CraftingMetal)
+
 		// Add skill bonus: +3% per skill level
 		chance := baseChance + smithSkill*3
 		if chance > 95 {
@@ -1332,17 +1117,22 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 		}
 
 		roll := rand.Intn(100) + 1
-		player.RoundTimeExpiry = time.Now().Add(15 * time.Second)
-		player.RoundTime = 15
+		rtSec := e.SetRoundTime(player, 15)
 
 		if roll > chance {
 			// Fail: restart from heating step
 			player.CraftingStep = 2
 			e.SavePlayer(ctx, player)
+
 			return &CommandResult{
-				Messages:      []string{"You quench the hot metal in a pool of water. After some examination, you surmise that it will require more work."},
-				RoomBroadcast: []string{fmt.Sprintf("%s works diligently at the forge.", player.FirstName)},
-				PlayerState:   player,
+				Messages: []string{
+					"You quench the hot metal in a pool of water. After some examination, you surmise that it will require more work.",
+					fmt.Sprintf("[Round: %d sec]", rtSec),
+				},
+				RoomBroadcast: []string{
+					fmt.Sprintf("%s works diligently at the forge.", player.FirstName),
+				},
+				PlayerState: player,
 			}
 		}
 
@@ -1350,36 +1140,50 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 		player.CraftingStep = 4
 		e.SavePlayer(ctx, player)
 
-		// High roll = almost done message
+		// Almost done message
 		if roll <= chance/2 {
 			return &CommandResult{
-				Messages:      []string{"You quench the hot metal in a pool of water. It looks like it is almost finished!"},
-				RoomBroadcast: []string{fmt.Sprintf("%s works diligently at the forge.", player.FirstName)},
-				PlayerState:   player,
+				Messages: []string{
+					"You quench the hot metal in a pool of water. It looks like it is almost finished!",
+					fmt.Sprintf("[Round: %d sec]", rtSec),
+				},
+				RoomBroadcast: []string{
+					fmt.Sprintf("%s works diligently at the forge.", player.FirstName),
+				},
+				PlayerState: player,
 			}
 		}
+
 		return &CommandResult{
-			Messages:      []string{"You quench the hot metal in a pool of water. Pleased with your progress, you surmise that it will only require a little more work."},
-			RoomBroadcast: []string{fmt.Sprintf("%s works diligently at the forge.", player.FirstName)},
-			PlayerState:   player,
+			Messages: []string{
+				"You quench the hot metal in a pool of water. Pleased with your progress, you surmise that it will only require a little more work.",
+				fmt.Sprintf("[Round: %d sec]", rtSec),
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf("%s works diligently at the forge.", player.FirstName),
+			},
+			PlayerState: player,
 		}
 
 	case 4: // Quenched → Buff
 		player.CraftingStep = 5
-		player.RoundTimeExpiry = time.Now().Add(15 * time.Second)
-		player.RoundTime = 15
+		rtSec := e.SetRoundTime(player, 15)
 		e.SavePlayer(ctx, player)
 
 		return &CommandResult{
-			Messages:      []string{"You buff the metal, smoothing and polishing the surface. Your weapon is nearly complete!"},
-			RoomBroadcast: []string{fmt.Sprintf("%s works diligently at the forge.", player.FirstName)},
-			PlayerState:   player,
+			Messages: []string{
+				"You buff the metal, smoothing and polishing the surface. Your weapon is nearly complete!",
+				fmt.Sprintf("[Round: %d sec]", rtSec),
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf("%s works diligently at the forge.", player.FirstName),
+			},
+			PlayerState: player,
 		}
 
 	case 5: // Buffed → Sharpen (complete!)
 		player.CraftingStep = 0
-		player.RoundTimeExpiry = time.Now().Add(15 * time.Second)
-		player.RoundTime = 15
+		rtSec := e.SetRoundTime(player, 15)
 
 		// Find the CRAFTABLE item definition matching the crafting item
 		var weaponDef *gameworld.ItemDef
@@ -1401,7 +1205,13 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 			player.CraftingMetal = ""
 			player.CraftingItem = ""
 			e.SavePlayer(ctx, player)
-			return &CommandResult{Messages: []string{"Something went wrong with your crafting."}}
+
+			return &CommandResult{
+				Messages: []string{
+					"Something went wrong with your crafting.",
+					fmt.Sprintf("[Round: %d sec]", rtSec),
+				},
+			}
 		}
 
 		// Find the adjective ID for the metal name
@@ -1436,21 +1246,31 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 		msgs := []string{
 			fmt.Sprintf("You carefully sharpen your weapon on a large whetstone until its cutting edge is honed to deadly precision. Your %s %s is complete!", craftingMetal, craftingItem),
 		}
+
 		if xpAward > 0 {
 			msgs = append(msgs, fmt.Sprintf("You have been awarded %d experience points.", xpAward))
 		}
 
+		msgs = append(msgs, fmt.Sprintf("[Round: %d sec]", rtSec))
+
 		return &CommandResult{
-			Messages:      msgs,
-			RoomBroadcast: []string{fmt.Sprintf("%s finishes crafting %s!", player.FirstName, itemName)},
-			PlayerState:   player,
+			Messages: msgs,
+			RoomBroadcast: []string{
+				fmt.Sprintf("%s finishes crafting %s!", player.FirstName, itemName),
+			},
+			PlayerState: player,
 		}
 
 	default:
 		player.CraftingStep = 0
 		player.CraftingItem = ""
 		player.CraftingMetal = ""
-		return &CommandResult{Messages: []string{"Your crafting state was invalid. It has been reset."}}
+
+		return &CommandResult{
+			Messages: []string{
+				"Your crafting state was invalid. It has been reset.",
+			},
+		}
 	}
 }
 
@@ -1515,8 +1335,7 @@ func (e *GameEngine) doRepair(ctx context.Context, player *Player, args []string
 		}
 		roll := rand.Intn(100) + 1
 
-		player.RoundTimeExpiry = time.Now().Add(10 * time.Second)
-		player.RoundTime = 10
+		e.SetRoundTime(player, 10)
 
 		itemName := e.formatItemName(def, ii.Adj1, ii.Adj2, ii.Adj3)
 
@@ -1620,11 +1439,8 @@ func (e *GameEngine) doForageReal(ctx context.Context, player *Player) *CommandR
 		}
 	}
 
-	// Every valid forage attempt takes 20 seconds.
-	rtSec := 20
-	player.RoundTimeExpiry = time.Now().Add(
-		time.Duration(rtSec) * time.Second,
-	)
+	// Every valid forage attempt has a base round time of 20 seconds.
+	rtSec := e.SetRoundTime(player, 20)
 
 	// LOFP-style skill check:
 	// 25% base + 5% per Woodlore rank.

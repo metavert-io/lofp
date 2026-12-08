@@ -74,7 +74,7 @@ func buildPointsForLevel(level int) int {
 	return 20 + 10*level
 }
 
-func (e *GameEngine) weaponMagicStats(item *InventoryItem, def *gameworld.ItemDef) (val2, val3, val5 int) {
+func (e *GameEngine) itemMagicStats(item *InventoryItem, def *gameworld.ItemDef) (val2, val3, val5 int) {
 
 	if item == nil {
 		return 0, 0, 0
@@ -143,7 +143,7 @@ func (e *GameEngine) weaponCritDamage(wielded *InventoryItem, weaponDef *gamewor
 		return 0, ""
 	}
 
-	_, val3, val5 := e.weaponMagicStats(wielded, weaponDef)
+	_, val3, val5 := e.itemMagicStats(wielded, weaponDef)
 
 	if val3 == 0 {
 		val3 = weaponDef.Parameter3
@@ -250,6 +250,8 @@ func elementalImmunityType(dmgType string) int {
 		return gameworld.ImmunityCrushing
 	case "undead":
 		return gameworld.ImmunityUndead
+	case "necrotic":
+		return gameworld.ImmunityLife
 	default:
 		return gameworld.ImmunityEnsnare
 	}
@@ -545,12 +547,14 @@ func playerAttackSkillLevel(player *Player, weaponDef *gameworld.ItemDef, offhan
 func (e *GameEngine) playerDefenseRating(player *Player) int {
 	rating := 25
 	rating += player.Level * 3
-	rating += player.Skills[6] * 5 // Dodge & Parry: +5 per rank
+	rating += player.Skills[6] * 5
 	rating += player.EffectiveStat(StatAgility) / 5
-	// Martial Arts defense bonus: +2 per rank if unarmed
+
+	// Martial Arts defense bonus.
 	if player.Wielded == nil {
 		rating += player.Skills[24] * 2
 	}
+
 	switch player.Stance {
 	case StanceOffensive:
 		rating -= 15
@@ -561,7 +565,9 @@ func (e *GameEngine) playerDefenseRating(player *Player) int {
 	case StanceWary:
 		rating += 5
 	}
+
 	rating += player.DefenseBonus
+
 	switch player.Position {
 	case 1:
 		rating -= 15
@@ -573,22 +579,32 @@ func (e *GameEngine) playerDefenseRating(player *Player) int {
 
 	if player.Offhand != nil {
 		def := e.items[player.Offhand.Archetype]
+
 		if isShield(def) {
 			rating += def.Parameter1
+
+			val2, _, _ := e.itemMagicStats(player.Offhand, def)
+			rating += val2
 		}
 	}
+
+	rating += player.EffectiveStat(StunnedEffect)
 
 	return rating
 }
 
-func playerArmorPercent(player *Player, items map[int]*gameworld.ItemDef) int {
+func (e *GameEngine) playerArmorPercent(player *Player) int {
 	total := 0
 
-	for _, worn := range player.Worn {
-		def := items[worn.Archetype]
+	for i := range player.Worn {
+		worn := &player.Worn[i]
+		def := e.items[worn.Archetype]
+
 		if def != nil && def.Type == "ARMOR" {
 			total += def.Parameter1
-			total += worn.Val2
+
+			val2, _, _ := e.itemMagicStats(worn, def)
+			total += val2
 		}
 	}
 
@@ -809,7 +825,7 @@ func (e *GameEngine) checkMagicWeapon(player *Player, wielded *InventoryItem, we
 		return false
 	}
 
-	bonus, _, _ := e.weaponMagicStats(wielded, weaponDef)
+	bonus, _, _ := e.itemMagicStats(wielded, weaponDef)
 
 	switch monDef.MagicWeapon {
 	case 1:
@@ -1487,16 +1503,11 @@ func (e *GameEngine) doAttackMonster(ctx context.Context, player *Player, target
 		rtSeconds = 2
 	}
 
-	player.RoundTimeExpiry = time.Now().Add(
-		time.Duration(rtSeconds) * time.Second,
-	)
+	rtSeconds = e.SetRoundTime(player, max(2, rtSeconds))
 
 	result.Messages = append(
 		result.Messages,
-		fmt.Sprintf(
-			"[Round: %d sec]",
-			rtSeconds,
-		),
+		fmt.Sprintf("[Round: %d sec]", rtSeconds),
 	)
 
 	// Unload primary ranged weapon after firing.
@@ -1588,7 +1599,7 @@ func (e *GameEngine) resolvePlayerWeaponAttack(player *Player, inst *MonsterInst
 	// Weapon magic bonus applies to the weapon actually attacking.
 	if weapon != nil {
 		weaponBonus, _, _ :=
-			e.weaponMagicStats(
+			e.itemMagicStats(
 				weapon,
 				weaponDef,
 			)
@@ -1596,18 +1607,26 @@ func (e *GameEngine) resolvePlayerWeaponAttack(player *Player, inst *MonsterInst
 		attackRating += weaponBonus
 	}
 
-	if inst.Stunned {
-		attackRating += 20
+	monDefense := def.Defense + inst.DefenseBonus
+
+	// Apply stun defense penalty.
+	for _, effect := range inst.ActiveStatEffects {
+		if effect.Stat == StunnedEffect {
+			monDefense += effect.Modifier
+		}
 	}
 
-	monDefense :=
-		def.Defense +
-			inst.DefenseBonus
+	// Apply posture penalties.
+	switch inst.Position {
+	case 1: // Sitting
+		monDefense -= 15
+	case 2: // Lying
+		monDefense -= 25
+	case 3: // Kneeling
+		monDefense -= 10
+	}
 
-	toHit := calcToHit(
-		attackRating,
-		monDefense,
-	)
+	toHit := calcToHit(attackRating, monDefense)
 
 	roll := rand.Intn(100) + 1
 
@@ -2005,10 +2024,19 @@ func (e *GameEngine) resolvePlayerWeaponAttack(player *Player, inst *MonsterInst
 		// APPLY DAMAGE
 		// --------------------------------------------------------
 
-		//stunned was falling out due to monster locking, so added it to damage monster where its locked/unlocked.
-		stunned := excellent && rand.Intn(100) < 30
+		stunned := false
+		knockedDown := false
 
-		damageResult := e.damageMonster(player, inst.ID, dmg, stunned)
+		if excellent && toHit < 95 {
+			effectRoll := rand.Intn(100)
+
+			stunned = effectRoll < 60 ||
+				(effectRoll >= 65 && effectRoll < 70)
+
+			knockedDown = effectRoll >= 60 && effectRoll < 70
+		}
+
+		damageResult := e.damageMonster(player, inst.ID, dmg, stunned, knockedDown)
 		killed := damageResult.Killed
 
 		if damageResult.BrokeCharm {
@@ -2016,6 +2044,10 @@ func (e *GameEngine) resolvePlayerWeaponAttack(player *Player, inst *MonsterInst
 				msgs,
 				"The pain snaps it out of the charm.",
 			)
+		}
+
+		if damageResult.BrokeSleep {
+			msgs = append(msgs, "It awakens!")
 		}
 
 		if damageResult.DisruptedSpell {
@@ -2260,6 +2292,7 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 		return nil, nil
 	}
 
+	backstab := inst.Hidden
 	// ------------------------------------------------------------
 	// Monster is restrained (webbed, trapped, etc.) — check escape.
 	// ------------------------------------------------------------
@@ -2301,10 +2334,10 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 	}
 
 	// ------------------------------------------------------------
-	// Commanded creature guard redirect.
+	// Commanded creature guard redirect.  Backstab bypasses guards.
 	// ------------------------------------------------------------
 
-	if e.monsterMgr != nil {
+	if e.monsterMgr != nil && !backstab {
 		e.monsterMgr.mu.Lock()
 
 		for i := range e.monsterMgr.instances {
@@ -2351,10 +2384,10 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 	}
 
 	// ------------------------------------------------------------
-	// Player guard redirect.
+	// Player guard redirect. Backstab bypasses guards.
 	// ------------------------------------------------------------
 
-	if e.sessions != nil {
+	if e.sessions != nil && !backstab {
 		for _, guard := range e.sessions.OnlinePlayers() {
 			if guard.GuardTarget == player.FirstName &&
 				guard.RoomNumber == player.RoomNumber &&
@@ -2383,6 +2416,17 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 	article := articleFor(name, def.Unique)
 	capArt := capArticle(article)
 
+	if backstab {
+		inst.Hidden = false
+
+		revealMsg := fmt.Sprintf(
+			"%s%s reveals itself.", capArt, name,
+		)
+
+		//	playerMsgs = append(playerMsgs, revealMsg)
+		roomMsgs = append(roomMsgs, revealMsg)
+	}
+
 	// Attacking reveals an invisible monster.
 	if e.breakMonsterInvisibility(inst) {
 		roomMsgs = append(
@@ -2402,7 +2446,7 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 	// Special attack.
 	// ------------------------------------------------------------
 
-	if specDmg, specType := monsterSpecialDamage(def); specDmg > 0 {
+	if specDmg, specType := monsterSpecialDamage(def); !backstab && specDmg > 0 {
 
 		// Combat Maneuvering:
 		// 2% per rank chance to dodge special attack (max 95%).
@@ -2451,7 +2495,7 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 				)
 			}
 
-			armorPct := playerArmorPercent(player, e.items)
+			armorPct := e.playerArmorPercent(player)
 			specDmg = applyArmor(specDmg, armorPct)
 
 			damageType := strings.ToUpper(specType)
@@ -2515,6 +2559,15 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 						"The pain snaps you out of the charm.",
 					)
 				}
+
+				if player.RemoveStatEffect(SleepEffect) {
+					playerMsgs = append(
+						playerMsgs,
+						"You Awaken!",
+					)
+					player.Sleeping = false
+				}
+
 			}
 
 			disruptedSpell := e.tryInterruptPlayerSpell(player)
@@ -2554,7 +2607,7 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 				}
 			}
 
-			playerMsgs = append(playerMsgs, specText)
+			//	playerMsgs = append(playerMsgs, specText)
 
 			playerMsgs = append(
 				playerMsgs,
@@ -2638,6 +2691,7 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 				)
 			}
 		}
+		return playerMsgs, roomMsgs
 	}
 
 	// ------------------------------------------------------------
@@ -2647,19 +2701,25 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 	monWeaponName := e.monsterWeaponName(def)
 	monVerb, monDmgNoun := monsterAttackVerb(def, e.items)
 
-	/*
-		roomMsgs = append(
-			playerMsgs,
-			fmt.Sprintf(
-				"%s%s %s %s with its %s.",
-				capArt,
-				name,
-				monVerb,
-				e.playerDisplayName(player),
-				monWeaponName,
-			),
-		)  */
+	attackText := fmt.Sprintf(
+		"%s%s %s %s with its %s.",
+		capArt,
+		name,
+		monVerb,
+		e.playerDisplayName(player),
+		monWeaponName,
+	)
 
+	if backstab {
+		attackText = fmt.Sprintf(
+			"%s%s backstabs at %s.",
+			capArt,
+			name,
+			e.playerDisplayName(player),
+		)
+
+		//playerMsgs = append(playerMsgs, attackText)
+	}
 	// Weather modifier for monsters too.
 	wMod := e.weatherMod(inst.RoomNumber)
 	defRating := e.playerDefenseRating(player)
@@ -2696,10 +2756,13 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 		}
 	}
 
-	toHit := calcToHit(
-		def.Attack1+wMod,
-		defRating,
-	)
+	attackRating := def.Attack1 + wMod
+
+	if backstab {
+		attackRating += def.HideSkill
+	}
+
+	toHit := calcToHit(attackRating, defRating)
 
 	roll := rand.Intn(100) + 1
 
@@ -2723,13 +2786,28 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 		)
 
 		dmg := monsterDamage(def)
+		baseDmg := dmg
 
-		armorPct := playerArmorPercent(player, e.items)
+		armorPct := e.playerArmorPercent(player)
 		dmg = applyArmor(dmg, armorPct)
+
+		afterArmorDmg := dmg
+
+		if backstab {
+			dmg *= 2 + def.HideSkill/10
+		}
 
 		if dmg <= 0 {
 			dmg = 1
 		}
+
+		if backstab {
+			fmt.Printf(
+				"[BACKSTAB] Base=%d Armor=%d AfterArmor=%d Final=%d\n",
+				baseDmg, armorPct, afterArmorDmg, dmg,
+			)
+		}
+
 		bodytype := "HUMAN"
 
 		if player.WolfForm {
@@ -2755,6 +2833,13 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 					playerMsgs,
 					"The pain snaps you out of the charm.",
 				)
+			}
+			if player.RemoveStatEffect(SleepEffect) {
+				playerMsgs = append(
+					playerMsgs,
+					"You Awaken!",
+				)
+				player.Sleeping = false
 			}
 		}
 
@@ -2876,12 +2961,8 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 		// --------------------------------------------------------
 
 		monBroadcast := fmt.Sprintf(
-			"%s%s %s %s with its %s. %s %s.",
-			capArt,
-			name,
-			monVerb,
-			e.playerDisplayName(player),
-			monWeaponName,
+			"%s %s %s.",
+			attackText,
 			hitLabel,
 			simplifiedDamageTier(dmg),
 		)
@@ -2951,6 +3032,52 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 			)
 		}
 
+		// Excellent hit: stun and/or knockdown.
+		if excellent && toHit < 95 &&
+			!player.Dead && !player.Unconscious {
+
+			effectRoll := rand.Intn(100)
+
+			stun := effectRoll < 60 ||
+				(effectRoll >= 65 && effectRoll < 70)
+
+			knockdown := effectRoll >= 60 && effectRoll < 70
+
+			if stun && !player.Stunned {
+				player.Stunned = true
+
+				player.ApplyStatEffect(
+					0,
+					EffectStunned,
+					StunnedEffect,
+					-20,
+					10*time.Second,
+					0,
+				)
+
+				playerMsgs = append(playerMsgs, " You are stunned!")
+
+				monBroadcast += fmt.Sprintf(
+					" %s is stunned!",
+					e.playerDisplayName(player),
+				)
+			}
+
+			if knockdown && player.Position != 2 {
+				player.Position = 2
+
+				playerMsgs = append(
+					playerMsgs,
+					" You are knocked to the ground!",
+				)
+
+				monBroadcast += fmt.Sprintf(
+					" %s is knocked to the ground!",
+					e.playerDisplayName(player),
+				)
+			}
+		}
+
 		roomMsgs = append(
 			roomMsgs,
 			monBroadcast,
@@ -2967,17 +3094,7 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 			),
 		)
 
-		roomMsgs = append(
-			roomMsgs,
-			fmt.Sprintf(
-				"%s%s %s %s with its %s. Miss.",
-				capArt,
-				name,
-				monVerb,
-				e.playerDisplayName(player),
-				monWeaponName,
-			),
-		)
+		roomMsgs = append(roomMsgs, attackText+" Miss.")
 	}
 
 	return playerMsgs, roomMsgs
@@ -3083,6 +3200,9 @@ func (e *GameEngine) doDepart(player *Player) *CommandResult {
 	player.Diseased = false
 	player.Invisible = false
 	player.Hidden = false
+	player.Sleeping = false
+	player.Unconscious = false
+	player.CanFly = false
 	// Death clears all temporary status/stat effects.
 	player.ActiveStatEffects = nil
 
@@ -3115,9 +3235,11 @@ type MonsterDamageResult struct {
 	Stunned        bool
 	BrokeCharm     bool
 	DisruptedSpell bool
+	BrokeSleep     bool
+	KnockedDown    bool
 }
 
-func (e *GameEngine) damageMonster(player *Player, monsterID int, dmg int, stunned bool) MonsterDamageResult {
+func (e *GameEngine) damageMonster(player *Player, monsterID int, dmg int, stunned bool, knockedDown bool) MonsterDamageResult {
 
 	var result MonsterDamageResult
 
@@ -3162,6 +3284,10 @@ func (e *GameEngine) damageMonster(player *Player, monsterID int, dmg int, stunn
 
 		if dmg > 0 {
 
+			if inst.RemoveStatEffect(SleepEffect) {
+				result.BrokeSleep = true
+			}
+
 			// Any direct damage breaks Charm.
 			if inst.RemoveStatEffect(CharmEffect) {
 				result.BrokeCharm = true
@@ -3197,12 +3323,27 @@ func (e *GameEngine) damageMonster(player *Player, monsterID int, dmg int, stunn
 		}
 
 		// --------------------------------------------------------
-		// STUN
+		// STUN AND KNOCKDOWN
 		// --------------------------------------------------------
 
-		if stunned {
+		if stunned && !inst.HasStatEffect(StunnedEffect) {
 			inst.Stunned = true
+
+			inst.ApplyStatEffect(
+				0,
+				EffectStunned,
+				StunnedEffect,
+				-20,
+				10*time.Second,
+				0,
+			)
+
 			result.Stunned = true
+		}
+
+		if knockedDown && inst.Position != 2 {
+			inst.Position = 2
+			result.KnockedDown = true
 		}
 
 		return result
@@ -3211,15 +3352,7 @@ func (e *GameEngine) damageMonster(player *Player, monsterID int, dmg int, stunn
 	return result
 }
 
-func (e *GameEngine) applyMonsterStatEffect(
-	monsterID int,
-	effectID int,
-	source EffectSource,
-	stat StatID,
-	modifier int,
-	duration time.Duration,
-	ticks int,
-) bool {
+func (e *GameEngine) applyMonsterStatEffect(monsterID int, effectID int, source EffectSource, stat StatID, modifier int, duration time.Duration, ticks int) bool {
 
 	e.monsterMgr.mu.Lock()
 	defer e.monsterMgr.mu.Unlock()
@@ -3269,19 +3402,7 @@ func (e *GameEngine) handleMonsterDeath(killer *Player, inst *MonsterInstance, d
 							Source:    EffectStunned,
 							Stat:      StunnedEffect,
 							Modifier:  0,
-							ExpiresAt: time.Now().Add(20 * time.Second),
-						},
-						StatEffect{
-							Source:    EffectStunned,
-							Stat:      StatAgility,
-							Modifier:  -p.EffectiveStat(StatAgility),
-							ExpiresAt: time.Now().Add(20 * time.Second),
-						},
-						StatEffect{
-							Source:    EffectStunned,
-							Stat:      StatQuickness,
-							Modifier:  -p.EffectiveStat(StatQuickness),
-							ExpiresAt: time.Now().Add(20 * time.Second),
+							ExpiresAt: time.Now().Add(15 * time.Second),
 						},
 					)
 
@@ -3312,22 +3433,7 @@ func (e *GameEngine) handleMonsterDeath(killer *Player, inst *MonsterInstance, d
 		}
 	}
 
-	// Base XP formula:
-	// Body + Attack/5 + Defense/5 + Armor/2
-	// + MagicResist/5 + SpellSkill/5.
-	baseXP := def.Body + def.Attack1/5 + def.Defense/5 + def.Armor/2
-
-	if def.MagicResist > 0 {
-		baseXP += def.MagicResist / 5
-	}
-
-	if def.SpellSkill > 0 {
-		baseXP += def.SpellSkill / 2
-	}
-
-	if baseXP < 10 {
-		baseXP = 10
-	}
+	baseXP := monsterBaseXP(def)
 
 	// ------------------------------------------------------------
 	// Shared XP based on damage contribution.
@@ -3604,6 +3710,35 @@ func (e *GameEngine) handleMonsterDeath(killer *Player, inst *MonsterInstance, d
 			)
 		}
 	}
+}
+
+func monsterBaseXP(def *gameworld.MonsterDef) int {
+	baseXP := def.Body +
+		def.Attack1/5 +
+		def.Defense/5 +
+		def.Armor/2
+
+	if def.MagicResist > 0 {
+		baseXP += def.MagicResist / 5
+	}
+
+	if def.SpellSkill > 0 {
+		baseXP += def.SpellSkill / 2
+	}
+
+	// Additional XP for the monster's spell repertoire.
+	for _, spellID := range def.Spells {
+		if spell := FindSpellByID(spellID); spell != nil {
+			baseXP += spell.Level * 3
+		}
+	}
+
+	// Additional XP for special attacks.
+	if def.SpecUse > 0 {
+		baseXP += def.SpecBase + def.SpecDmg
+	}
+
+	return max(10, baseXP)
 }
 
 func (e *GameEngine) clearCombatTargetsForMonster(monsterID int) {
@@ -3905,8 +4040,8 @@ func (e *GameEngine) doSearchMonster(ctx context.Context, player *Player, args [
 		e.monsterMgr.mu.Unlock()
 
 		// Search roundtime.
-		player.RoundTimeExpiry = time.Now().Add(5 * time.Second)
-		msgs = append(msgs, " [Round: 5 sec]")
+		rtSeconds := e.SetRoundTime(player, 5)
+		msgs = append(msgs, fmt.Sprintf(" [Round: %d sec]", rtSeconds))
 
 		e.SavePlayer(ctx, player)
 
@@ -4000,26 +4135,6 @@ func (e *GameEngine) monsterCombatTick(inst *MonsterInstance, def *gameworld.Mon
 
 	// No combat target at all.
 	if inst.Target == "" && inst.TargetMonsterID < 0 {
-		return
-	}
-
-	// Stunned monsters lose their next attack.
-	// Do not clear Stunned in the general combat tick; it must persist
-	// until the monster actually gets an attack opportunity.
-	if inst.Stunned {
-		inst.Stunned = false
-
-		name := FormatMonsterName(def, e.monAdjs)
-
-		if e.localRoomBroadcast != nil {
-			e.localRoomBroadcast(
-				inst.RoomNumber,
-				[]string{
-					fmt.Sprintf("A %s is stunned and does nothing.", name),
-				},
-			)
-		}
-
 		return
 	}
 
@@ -4142,11 +4257,19 @@ func (e *GameEngine) monsterCombatTick(inst *MonsterInstance, def *gameworld.Mon
 	var playerMsgs []string
 	var roomMsgs []string
 
+	silenced := inst.HasStatEffect(SilenceEffect) && !def.SilenceIgnore
+
+	// Silence cancels any currently prepared spell.
+	if silenced {
+		inst.PreparedSpell = 0
+		inst.SpellReadyAt = time.Time{}
+	}
+
 	// ------------------------------------------------------------
 	// FINISH A PREPARED SPELL
 	// ------------------------------------------------------------
 
-	if inst.PreparedSpell > 0 {
+	if !inst.Hidden && inst.PreparedSpell > 0 {
 
 		// Still preparing. No physical attack this tick.
 		if time.Now().Before(inst.SpellReadyAt) {
@@ -4168,7 +4291,9 @@ func (e *GameEngine) monsterCombatTick(inst *MonsterInstance, def *gameworld.Mon
 			e.monsterMgr.mu.Lock()
 		}
 
-	} else if def.SpellUse > 0 &&
+	} else if !inst.Hidden &&
+		!silenced &&
+		def.SpellUse > 0 &&
 		len(def.Spells) > 0 &&
 		rand.Intn(100) < def.SpellUse {
 
@@ -4575,18 +4700,8 @@ func (e *GameEngine) monsterAttackMonster(attacker *MonsterInstance, attackerDef
 								Source:    EffectStunned,
 								Stat:      StunnedEffect,
 								Modifier:  0,
-								ExpiresAt: time.Now().Add(20 * time.Second),
+								ExpiresAt: time.Now().Add(15 * time.Second),
 							},
-							StatEffect{
-								Source:    EffectStunned,
-								Stat:      StatAgility,
-								Modifier:  -p.EffectiveStat(StatAgility),
-								ExpiresAt: time.Now().Add(20 * time.Second)},
-							StatEffect{
-								Source:    EffectStunned,
-								Stat:      StatQuickness,
-								Modifier:  -p.EffectiveStat(StatQuickness),
-								ExpiresAt: time.Now().Add(20 * time.Second)},
 						)
 
 						if e.sendToPlayer != nil {

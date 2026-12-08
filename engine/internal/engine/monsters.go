@@ -2,7 +2,6 @@ package engine
 
 import (
 	"fmt"
-	"log"
 	"math/rand"
 	"strings"
 	"sync"
@@ -18,6 +17,7 @@ type MonsterInstance struct {
 	DefNumber      int                   `json:"defNumber"`
 	RoomNumber     int                   `json:"roomNumber"`
 	Alive          bool                  `json:"alive"`
+	Position       int                   `bson:"position" json:"position"` // 0=standing, 1=sitting, 2=laying, 3=kneeling, 4=flying
 	Sedated        bool                  `json:"sedated"`
 	Stunned        bool                  `json:"-"` // stunned: skip next combat tick, easier to hit
 	Skinned        bool                  `json:"-"` // already skinned
@@ -28,6 +28,7 @@ type MonsterInstance struct {
 	Searched       bool                  `json:"-"` // already searched for loot
 	DeathTime      time.Time             `json:"-"` // when it died (for corpse decay)
 	DamageByPlayer map[bson.ObjectID]int `json:"-"` // tracks damage dealt by players for loot distribution
+	Hidden         bool                  `bson:"hidden,omitempty" json:"hidden,omitempty"`
 
 	CommanderID     string `json:"-"` //player NAME of the summoner/controller (if any)
 	ControlType     string `json:"-"` // "SUMMONED" or "CONTROLLED" for player-controlled monsters
@@ -244,6 +245,11 @@ func (e *GameEngine) generateMonsterForRoom(roomNum int) {
 	ticks := mm.roomSpawnTicks[roomNum]
 	chance := monsterSpawnChance(ticks)
 
+	/* 	fmt.Printf(
+		"[SPAWN] Room=%d Group=%d Tick=%d Chance=%d%%\n",
+		roomNum, groupID, ticks, chance,
+	) */
+
 	// Tick 1 deliberately cannot generate anything.
 	if chance <= 0 {
 		// Defensive reset in case the counter somehow gets outside
@@ -260,9 +266,29 @@ func (e *GameEngine) generateMonsterForRoom(roomNum int) {
 
 	if chanceRoll >= chance {
 
+		/* 		fmt.Printf(
+		   			"[SPAWN] Room=%d Roll=%d FAILED against %d%%\n",
+		   			roomNum, chanceRoll, chance,
+		   		)
+		*/
+		// Failed final attempt. Restart the generation cycle.
+		if ticks >= 4 {
+			mm.roomSpawnTicks[roomNum] = 0
+
+			/* 			fmt.Printf(
+				"[SPAWN] Room=%d Cycle exhausted. Resetting.\n",
+				roomNum,
+			) */
+		}
+
 		mm.mu.Unlock()
 		return
 	}
+
+	/* 	fmt.Printf(
+		"[SPAWN] Room=%d Roll=%d PASSED against %d%%\n",
+		roomNum, chanceRoll, chance,
+	) */
 
 	// ------------------------------------------------------------
 	// BUILD ELIGIBLE MLIST CANDIDATES
@@ -304,6 +330,12 @@ func (e *GameEngine) generateMonsterForRoom(roomNum int) {
 			}
 		}
 
+		/* 		fmt.Printf(
+			"[SPAWN] Room=%d Monster=%d Count=%d Max=%d Weight=%d\n",
+			roomNum, ml.MonsterID, existingCount,
+			ml.MaxCount, ml.Probability,
+		) */
+
 		if existingCount >= ml.MaxCount {
 			continue
 		}
@@ -326,6 +358,11 @@ func (e *GameEngine) generateMonsterForRoom(roomNum int) {
 	// The generation roll succeeded, but there is nothing eligible
 	// to generate because everything is capped or invalid.
 	if len(candidates) == 0 || totalWeight <= 0 {
+
+		/* 		fmt.Printf(
+			"[SPAWN] Room=%d No eligible candidates. Resetting cycle.\n",
+			roomNum,
+		) */
 
 		mm.roomSpawnTicks[roomNum] = 0
 		mm.mu.Unlock()
@@ -383,6 +420,7 @@ func (e *GameEngine) generateMonsterForRoom(roomNum int) {
 		DefenseBonus:    monsterPsiDefenseBonus(def.Disciplines),
 		TargetMonsterID: -1,
 		Mana:            def.Mana,
+		Hidden:          def.HideSkill > 0 && rand.Intn(100) < def.HideSkill,
 	}
 
 	idx := len(mm.instances)
@@ -401,11 +439,20 @@ func (e *GameEngine) generateMonsterForRoom(roomNum int) {
 	// Don't hold the manager mutex while broadcasting.
 	mm.mu.Unlock()
 
+	/* 	fmt.Printf(
+		"[SPAWN] Room=%d Generated %s ID=%d HP=%d Hidden=%t\n",
+		roomNum,
+		FormatMonsterName(def, e.monAdjs),
+		inst.ID,
+		inst.CurrentHP,
+		inst.Hidden,
+	) */
+
 	// ------------------------------------------------------------
 	// GENERATION TEXT
 	// ------------------------------------------------------------
 
-	if e.localRoomBroadcast == nil {
+	if e.localRoomBroadcast == nil || inst.Hidden {
 		return
 	}
 
@@ -628,8 +675,8 @@ func (e *GameEngine) MonsterLookLines(roomNum int) []string {
 
 	for _, inst := range monsters {
 
-		// Invisible monsters are not shown in LOOK.
-		if inst.HasStatEffect(InvisibilityEffect) {
+		// Hidden and invisible monsters are not shown in LOOK.
+		if inst.Hidden || inst.HasStatEffect(InvisibilityEffect) {
 			continue
 		}
 
@@ -843,6 +890,156 @@ func (e *GameEngine) monsterTick(tick int) {
 			continue
 		}
 
+		name := FormatMonsterName(def, e.monAdjs)
+		article := articleFor(name, def.Unique)
+
+		// ------------------------------------------------------------
+		// TEMPORARY EFFECTS
+		// ------------------------------------------------------------
+
+		expiredEffects := inst.RemoveExpiredStatEffects()
+
+		for _, effect := range expiredEffects {
+
+			switch effect.Stat {
+
+			case StunnedEffect:
+				if !inst.HasStatEffect(StunnedEffect) {
+					inst.Stunned = false
+
+					e.localRoomBroadcast(
+						inst.RoomNumber,
+						[]string{
+							fmt.Sprintf(
+								"%s%s is no longer stunned.",
+								capArticle(article),
+								name,
+							),
+						},
+					)
+				}
+
+			case FearEffect:
+				e.localRoomBroadcast(
+					inst.RoomNumber,
+					[]string{
+						fmt.Sprintf(
+							"The %s is no longer afraid.",
+							name,
+						),
+					},
+				)
+
+			case CharmEffect:
+				e.localRoomBroadcast(
+					inst.RoomNumber,
+					[]string{
+						fmt.Sprintf(
+							"The %s no longer looks quite so friendly.",
+							name,
+						),
+					},
+				)
+
+			case SleepEffect:
+				if !inst.HasStatEffect(SleepEffect) {
+					e.localRoomBroadcast(
+						inst.RoomNumber,
+						[]string{
+							fmt.Sprintf(
+								"%s%s wakes up.",
+								capArticle(article),
+								name,
+							),
+						},
+					)
+				}
+			}
+		}
+
+		// ------------------------------------------------------------
+		// ACTION SPEED
+		// ------------------------------------------------------------
+
+		speed := def.Speed
+		if speed <= 0 {
+			speed = 3
+		}
+
+		// Haste and Slow modify the monster's action frequency.
+		if inst.HasStatEffect(HasteBuff) {
+			speed = max(1, speed/2)
+		} else if inst.HasStatEffect(SlowDebuff) {
+			speed *= 2
+		}
+
+		// Stunned monsters cannot perform any actions.
+		if inst.HasStatEffect(StunnedEffect) {
+			if tick%speed == 0 {
+				e.localRoomBroadcast(
+					inst.RoomNumber,
+					[]string{
+						fmt.Sprintf(
+							"%s%s is stunned and does nothing.",
+							capArticle(article),
+							name,
+						),
+					},
+				)
+			}
+
+			continue
+		}
+
+		// ------------------------------------------------------------
+		// SLEEP
+		//
+		// Sleeping monsters cannot move, attack or cast spells.
+		// Each action cycle provides a chance to wake up.
+		// ------------------------------------------------------------
+
+		if inst.HasStatEffect(SleepEffect) {
+
+			if tick%speed == 0 {
+
+				roll := rand.Intn(100)
+
+				switch {
+
+				case roll < 5:
+					inst.RemoveStatEffect(SleepEffect)
+
+					e.localRoomBroadcast(
+						inst.RoomNumber,
+						[]string{
+							fmt.Sprintf(
+								"%s%s wakes up.",
+								capArticle(article),
+								name,
+							),
+						},
+					)
+
+					// TODO: Monster remains lying down
+					// until it spends an action standing.
+
+				case roll < 15:
+					e.localRoomBroadcast(
+						inst.RoomNumber,
+						[]string{
+							fmt.Sprintf(
+								"%s%s snores softly.",
+								capArticle(article),
+								name,
+							),
+						},
+					)
+				}
+			}
+
+			continue
+		}
+
 		// Commanded creatures do nothing autonomously unless they
 		// have been explicitly ordered to attack another monster.
 		if inst.CommanderID != "" &&
@@ -850,14 +1047,12 @@ func (e *GameEngine) monsterTick(tick int) {
 			continue
 		}
 
-		// Speed determines action frequency:
-		// speed 1 = every tick, speed 3 = every 3 ticks.
-		speed := def.Speed
-		if speed <= 0 {
-			speed = 3
-		}
+		// ------------------------------------------------------------
+		// WAITING FOR NEXT ACTION
+		// ------------------------------------------------------------
 
 		if tick%speed != 0 {
+
 			// While waiting for the monster's next action tick,
 			// occasionally emit ambient TEX1-TEX4 flavor text.
 			if rand.Intn(100) < 8 {
@@ -888,37 +1083,27 @@ func (e *GameEngine) monsterTick(tick int) {
 		}
 
 		// ------------------------------------------------------------
-		// TEMPORARY EFFECTS
+		// POSTURE
+		//
+		// A lying monster must spend an action standing up.
 		// ------------------------------------------------------------
 
-		expiredEffects := inst.RemoveExpiredStatEffects()
+		if inst.Position != 0 && inst.Position != 4 {
 
-		for _, effect := range expiredEffects {
-			name := FormatMonsterName(def, e.monAdjs)
+			inst.Position = 0
 
-			switch effect.Stat {
-			case FearEffect:
-				e.localRoomBroadcast(
-					inst.RoomNumber,
-					[]string{
-						fmt.Sprintf(
-							"The %s is no longer afraid.",
-							name,
-						),
-					},
-				)
+			e.localRoomBroadcast(
+				inst.RoomNumber,
+				[]string{
+					fmt.Sprintf(
+						"%s%s stands up.",
+						capArticle(article),
+						name,
+					),
+				},
+			)
 
-			case CharmEffect:
-				e.localRoomBroadcast(
-					inst.RoomNumber,
-					[]string{
-						fmt.Sprintf(
-							"The %s no longer looks quite so friendly.",
-							name,
-						),
-					},
-				)
-			}
+			continue
 		}
 
 		// ------------------------------------------------------------
@@ -930,7 +1115,6 @@ func (e *GameEngine) monsterTick(tick int) {
 
 		if inst.HasStatEffect(CharmEffect) {
 			if rand.Intn(100) < 20 {
-				name := FormatMonsterName(def, e.monAdjs)
 
 				e.localRoomBroadcast(
 					inst.RoomNumber,
@@ -958,8 +1142,6 @@ func (e *GameEngine) monsterTick(tick int) {
 			e.monsterCombatTick(inst, def)
 			continue
 		}
-
-		name := FormatMonsterName(def, e.monAdjs)
 
 		// ------------------------------------------------------------
 		// AUTONOMOUS AGGRO
@@ -993,7 +1175,7 @@ func (e *GameEngine) monsterTick(tick int) {
 						p.Joined = true
 					}
 
-					if e.sendToPlayer != nil {
+					if e.sendToPlayer != nil && !inst.Hidden {
 						e.sendToPlayer(
 							p.FirstName,
 							[]string{
@@ -1048,8 +1230,6 @@ func (e *GameEngine) monsterTick(tick int) {
 		// Never wander while fighting either a player or monster.
 		// ------------------------------------------------------------
 
-		//def.Strategy < 301 &&  removed this check so that monsters with strategy >= 301 can wander when not in combat
-
 		if inst.Target == "" &&
 			inst.TargetMonsterID < 0 {
 
@@ -1057,22 +1237,9 @@ func (e *GameEngine) monsterTick(tick int) {
 
 			// Only log successful wander rolls so we don't flood the console.
 			if wanderRoll < 6 {
-				log.Printf(
-					"[WANDER] %s (id=%d, monster=%d) room=%d passed wander roll=%d",
-					FormatMonsterName(def, e.monAdjs),
-					inst.ID,
-					inst.DefNumber,
-					inst.RoomNumber,
-					wanderRoll,
-				)
 
 				room := e.rooms[inst.RoomNumber]
 				if room == nil {
-					log.Printf(
-						"[WANDER] monster id=%d FAILED: room %d not found",
-						inst.ID,
-						inst.RoomNumber,
-					)
 					continue
 				}
 
@@ -1104,27 +1271,10 @@ func (e *GameEngine) monsterTick(tick int) {
 				}
 
 				if len(exits) == 0 {
-					log.Printf(
-						"[WANDER] %s (id=%d) FAILED: no usable exits from room %d",
-						FormatMonsterName(def, e.monAdjs),
-						inst.ID,
-						inst.RoomNumber,
-					)
 					continue
 				}
 
 				chosen := exits[rand.Intn(len(exits))]
-
-				oldRoom := inst.RoomNumber
-
-				log.Printf(
-					"[WANDER] %s (id=%d) attempting %s: room %d -> %d",
-					FormatMonsterName(def, e.monAdjs),
-					inst.ID,
-					chosen.dir,
-					oldRoom,
-					chosen.destID,
-				)
 
 				if !e.moveMonsterDirection(
 					idx,
@@ -1132,25 +1282,10 @@ func (e *GameEngine) monsterTick(tick int) {
 					def,
 					chosen.dir,
 				) {
-					log.Printf(
-						"[WANDER] %s (id=%d) MOVE FAILED: %s from room %d -> %d",
-						FormatMonsterName(def, e.monAdjs),
-						inst.ID,
-						chosen.dir,
-						oldRoom,
-						chosen.destID,
-					)
+
 					continue
 				}
 
-				log.Printf(
-					"[WANDER] %s (id=%d) MOVED: room %d -> %d via %s",
-					FormatMonsterName(def, e.monAdjs),
-					inst.ID,
-					oldRoom,
-					chosen.destID,
-					chosen.dir,
-				)
 			}
 		}
 	}
@@ -1283,7 +1418,15 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 		// Equal skill/level:
 		//   SPELLSKILL 75 vs level 15
 		//   50 + 75 - (15 * 5) = 50%
-		castChance = 50 + def.SpellSkill - (player.Level * 5)
+		magicResistance := player.Level * 5
+
+		for _, effect := range player.ActiveStatEffects {
+			if effect.Stat == MagicResistance {
+				magicResistance += effect.Modifier
+			}
+		}
+
+		castChance = 50 + def.SpellSkill - magicResistance
 	}
 
 	if castChance < 5 {
@@ -1319,9 +1462,7 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 
 		case InvisibilityEffect:
 			// Do not stack Invisibility.
-
 			if inst.HasStatEffect(InvisibilityEffect) {
-				//	roomMsgs = append(roomMsgs, "Nothing happens.")
 				return playerMsgs, roomMsgs
 			}
 
@@ -1503,6 +1644,45 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 			}
 
 			return playerMsgs, roomMsgs
+
+		default:
+			if _, ok := player.HasStatEffect(spell.StatusType); ok {
+				roomMsgs = append(roomMsgs, "Nothing happens.")
+				return playerMsgs, roomMsgs
+			}
+
+			player.ApplyStatEffect(
+				spell.ID,
+				EffectSourceSpell,
+				spell.StatusType,
+				spell.DefBonus,
+				spell.Duration,
+				spell.Ticks,
+			)
+
+			if spell.StatusMsg != "" {
+				playerMsgs = append(
+					playerMsgs,
+					formatStatusMsg(
+						spell.StatusMsg,
+						monsterName,
+						"you",
+						false,
+					),
+				)
+
+				roomMsgs = append(
+					roomMsgs,
+					formatStatusMsg(
+						spell.StatusMsg,
+						monsterName,
+						player.FirstName,
+						false,
+					),
+				)
+			}
+
+			return playerMsgs, roomMsgs
 		}
 	}
 
@@ -1571,7 +1751,7 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 	player.BodyPoints -= dmg
 
 	// ------------------------------------------------------------
-	// DAMAGE BREAKS CHARM
+	// DAMAGE BREAKS CHARM AND SLEEP
 	// ------------------------------------------------------------
 
 	if dmg > 0 {
@@ -1580,6 +1760,11 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 				playerMsgs,
 				"The pain snaps you out of the charm.",
 			)
+		}
+
+		if player.RemoveStatEffect(SleepEffect) {
+			playerMsgs = append(playerMsgs, "You Awaken!")
+			player.Sleeping = false
 		}
 	}
 
@@ -1608,7 +1793,13 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 		bodytype = "ANIMAL"
 	}
 
-	part := randomBodyPart(bodytype, nil, e.bodyPartDefs, e.bodyTypeDefs, 0)
+	part := randomBodyPart(
+		bodytype,
+		nil,
+		e.bodyPartDefs,
+		e.bodyTypeDefs,
+		0,
+	)
 
 	severity := damageSeverity(dmg)
 
@@ -1667,6 +1858,67 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 				player.FirstName,
 			),
 		)
+	}
+
+	// ------------------------------------------------------------
+	// SPECTACULAR SUCCESS: STUN AND KNOCKDOWN
+	// ------------------------------------------------------------
+
+	if roll <= 5 &&
+		dmg > 0 &&
+		player.BodyPoints > 0 &&
+		!player.Dead &&
+		!player.Unconscious {
+
+		effectRoll := rand.Intn(100)
+
+		stunned := effectRoll < 60 ||
+			(effectRoll >= 65 && effectRoll < 70)
+
+		knockedDown := effectRoll >= 60 && effectRoll < 70
+
+		if stunned && !player.Stunned {
+			player.Stunned = true
+
+			player.ApplyStatEffect(
+				0,
+				EffectStunned,
+				StunnedEffect,
+				-20,
+				10*time.Second,
+				0,
+			)
+
+			playerMsgs = append(
+				playerMsgs,
+				"You are stunned!",
+			)
+
+			roomMsgs = append(
+				roomMsgs,
+				fmt.Sprintf(
+					"%s is stunned!",
+					e.playerDisplayName(player),
+				),
+			)
+		}
+
+		if knockedDown && player.Position != 2 {
+			player.Position = 2
+
+			playerMsgs = append(
+				playerMsgs,
+				"You are knocked to the ground!",
+			)
+
+			roomMsgs = append(
+				roomMsgs,
+				fmt.Sprintf(
+					"%s is knocked to the ground!",
+					e.playerDisplayName(player),
+				),
+			)
+		}
 	}
 
 	// ------------------------------------------------------------
@@ -1783,7 +2035,24 @@ func (e *GameEngine) moveMonsterDirection(idx int, inst *MonsterInstance, def *g
 	return true
 }
 
-func (m *MonsterInstance) ApplyStatEffect(effectID int, source EffectSource, stat StatID, modifier int, duration time.Duration, ticks int) {
+func (m *MonsterInstance) ApplyStatEffect(effectID int, source EffectSource, stat StatID, modifier int, duration time.Duration, ticks int) bool {
+
+	// Haste and Slow cancel each other.
+	switch stat {
+	case HasteBuff:
+		if m.HasStatEffect(SlowDebuff) {
+			m.RemoveStatEffect(SlowDebuff)
+			return false
+		}
+
+	case SlowDebuff:
+		if m.HasStatEffect(HasteBuff) {
+			m.RemoveStatEffect(HasteBuff)
+			return false
+		}
+	case SleepEffect:
+		m.Position = 2
+	}
 
 	expiresAt := time.Now().Add(duration)
 
@@ -1795,7 +2064,7 @@ func (m *MonsterInstance) ApplyStatEffect(effectID int, source EffectSource, sta
 			effect.Modifier = modifier
 			effect.ExpiresAt = expiresAt
 			effect.Ticks = ticks
-			return
+			return true
 		}
 	}
 
@@ -1807,6 +2076,8 @@ func (m *MonsterInstance) ApplyStatEffect(effectID int, source EffectSource, sta
 		ExpiresAt: expiresAt,
 		Ticks:     ticks,
 	})
+
+	return true
 }
 
 func (m *MonsterInstance) RemoveStatEffectsBySource(source EffectSource) bool {
