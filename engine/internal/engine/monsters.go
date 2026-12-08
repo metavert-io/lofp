@@ -8,22 +8,41 @@ import (
 	"time"
 
 	"github.com/metavert-io/lofp/internal/gameworld"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // MonsterInstance represents a spawned monster in the world.
 type MonsterInstance struct {
-	ID           int       `json:"id"`
-	DefNumber    int       `json:"defNumber"`
-	RoomNumber   int       `json:"roomNumber"`
-	Alive        bool      `json:"alive"`
-	Sedated      bool      `json:"sedated"`
-	Stunned      bool      `json:"-"` // stunned: skip next combat tick, easier to hit
-	Skinned      bool      `json:"-"` // already skinned
-	DefenseBonus int       `json:"-"` // from active psi defenses
-	CurrentHP  int       `json:"currentHP"`
-	Target     string    `json:"-"`
-	Searched   bool      `json:"-"` // already searched for loot
-	DeathTime  time.Time `json:"-"` // when it died (for corpse decay)
+	ID             int                   `json:"id"`
+	DefNumber      int                   `json:"defNumber"`
+	RoomNumber     int                   `json:"roomNumber"`
+	Alive          bool                  `json:"alive"`
+	Position       int                   `bson:"position" json:"position"` // 0=standing, 1=sitting, 2=laying, 3=kneeling, 4=flying
+	Sedated        bool                  `json:"sedated"`
+	Stunned        bool                  `json:"-"` // stunned: skip next combat tick, easier to hit
+	Skinned        bool                  `json:"-"` // already skinned
+	Restrained     bool                  `json:"-"` // webbed/ snared/ etc
+	DefenseBonus   int                   `json:"-"` // from active psi defenses
+	CurrentHP      int                   `json:"currentHP"`
+	Target         string                `json:"-"`
+	Searched       bool                  `json:"-"` // already searched for loot
+	DeathTime      time.Time             `json:"-"` // when it died (for corpse decay)
+	DamageByPlayer map[bson.ObjectID]int `json:"-"` // tracks damage dealt by players for loot distribution
+	Hidden         bool                  `bson:"hidden,omitempty" json:"hidden,omitempty"`
+
+	CommanderID     string `json:"-"` //player NAME of the summoner/controller (if any)
+	ControlType     string `json:"-"` // "SUMMONED" or "CONTROLLED" for player-controlled monsters
+	Following       string `json:"-"` //is following a player (for summoned monsters)
+	TargetMonsterID int    `json:"-"` //track controlled monster target // -1 means no monster target
+	Guarding        string `json:"-"` //creature guarding a player (for summoned monsters)
+	Watching        bool   `json:"-"` //creature is watching wich broadcasts the room back to the player on move
+
+	PreparedSpell int
+	SpellReadyAt  time.Time
+	Mana          int
+
+	// Temporary spell/stat modifiers
+	ActiveStatEffects []StatEffect `bson:"activeStatEffects,omitempty" json:"activeStatEffects,omitempty"`
 }
 
 // monsterManager handles monster spawning and tracking.
@@ -31,14 +50,53 @@ type monsterManager struct {
 	mu             sync.RWMutex
 	instances      []MonsterInstance
 	nextID         int
-	monstersByRoom map[int][]int    // roomNumber -> slice of instance indices
+	monstersByRoom map[int][]int     // roomNumber -> slice of instance indices
 	roomLastPlayer map[int]time.Time // roomNumber -> last time a player was present
+
+	// Number of 5-second generation ticks since this room last
+	// successfully generated a monster.
+	roomSpawnTicks map[int]int
 }
 
 func newMonsterManager() *monsterManager {
 	return &monsterManager{
 		monstersByRoom: make(map[int][]int),
 		roomLastPlayer: make(map[int]time.Time),
+		roomSpawnTicks: make(map[int]int),
+	}
+}
+
+// monsterSpawnChance returns the chance that a room will generate
+// one monster on the current 5-second generation tick.
+//
+// This is an experimental reconstruction based on historical play logs.
+/*func monsterSpawnChance(ticksSinceSpawn int) int {
+	switch ticksSinceSpawn {
+	case 1:
+		return 0
+	case 2:
+		return 15
+	case 3:
+		return 30
+	case 4:
+		return 45
+	default:
+		return 0
+	}
+} */
+
+func monsterSpawnChance(ticksSinceSpawn int) int {
+	switch ticksSinceSpawn {
+	case 1:
+		return 0
+	case 2:
+		return 10
+	case 3:
+		return 25
+	case 4:
+		return 35
+	default:
+		return 0
 	}
 }
 
@@ -130,12 +188,14 @@ func (e *GameEngine) spawnForRoom(roomNum int) {
 				hp += rand.Intn(def.ExtraBody/2+1) + def.ExtraBody/2
 			}
 			inst := MonsterInstance{
-				ID:           e.monsterMgr.nextID,
-				DefNumber:    ml.MonsterID,
-				RoomNumber:   roomNum,
-				Alive:        true,
-				CurrentHP:    hp,
-				DefenseBonus: monsterPsiDefenseBonus(def.Disciplines),
+				ID:              e.monsterMgr.nextID,
+				DefNumber:       ml.MonsterID,
+				RoomNumber:      roomNum,
+				Alive:           true,
+				CurrentHP:       hp,
+				DefenseBonus:    monsterPsiDefenseBonus(def.Disciplines),
+				TargetMonsterID: -1, // no monster target by default
+				Mana:            def.Mana,
 			}
 			idx := len(e.monsterMgr.instances)
 			e.monsterMgr.instances = append(e.monsterMgr.instances, inst)
@@ -158,15 +218,329 @@ func (e *GameEngine) spawnForRoom(roomNum int) {
 	}
 }
 
+func (e *GameEngine) generateMonsterForRoom(roomNum int) {
+
+	room := e.rooms[roomNum]
+	groupID := room.MonsterGroup
+	mm := e.monsterMgr
+
+	mm.mu.Lock()
+
+	// ------------------------------------------------------------
+	// GENERATION CYCLE
+	//
+	// Each occupied room gets one generation tick every 5 seconds:
+	//
+	//   Tick 1:  0%
+	//   Tick 2: 25%
+	//   Tick 3: 55%
+	//   Tick 4: 65%
+	//
+	// A successful spawn resets the cycle.
+	// If tick 4 fails, the cycle also resets with no monster.
+	// ------------------------------------------------------------
+
+	mm.roomSpawnTicks[roomNum]++
+
+	ticks := mm.roomSpawnTicks[roomNum]
+	chance := monsterSpawnChance(ticks)
+
+	/* 	fmt.Printf(
+		"[SPAWN] Room=%d Group=%d Tick=%d Chance=%d%%\n",
+		roomNum, groupID, ticks, chance,
+	) */
+
+	// Tick 1 deliberately cannot generate anything.
+	if chance <= 0 {
+		// Defensive reset in case the counter somehow gets outside
+		// the expected 1-4 range.
+		if ticks >= 4 {
+			mm.roomSpawnTicks[roomNum] = 0
+		}
+
+		mm.mu.Unlock()
+		return
+	}
+
+	chanceRoll := rand.Intn(100)
+
+	if chanceRoll >= chance {
+
+		/* 		fmt.Printf(
+		   			"[SPAWN] Room=%d Roll=%d FAILED against %d%%\n",
+		   			roomNum, chanceRoll, chance,
+		   		)
+		*/
+		// Failed final attempt. Restart the generation cycle.
+		if ticks >= 4 {
+			mm.roomSpawnTicks[roomNum] = 0
+
+			/* 			fmt.Printf(
+				"[SPAWN] Room=%d Cycle exhausted. Resetting.\n",
+				roomNum,
+			) */
+		}
+
+		mm.mu.Unlock()
+		return
+	}
+
+	/* 	fmt.Printf(
+		"[SPAWN] Room=%d Roll=%d PASSED against %d%%\n",
+		roomNum, chanceRoll, chance,
+	) */
+
+	// ------------------------------------------------------------
+	// BUILD ELIGIBLE MLIST CANDIDATES
+	//
+	// Probability is used as relative selection weight.
+	// MaxCount is the maximum number of that monster type
+	// currently alive in this room.
+	// ------------------------------------------------------------
+
+	type candidate struct {
+		monsterID int
+		weight    int
+	}
+
+	var candidates []candidate
+	totalWeight := 0
+
+	for _, ml := range e.monsterLists {
+		if ml.Room != groupID {
+			continue
+		}
+
+		def := e.monsters[ml.MonsterID]
+		if def == nil {
+			continue
+		}
+
+		existingCount := 0
+
+		for _, idx := range mm.monstersByRoom[roomNum] {
+			if idx < 0 || idx >= len(mm.instances) {
+				continue
+			}
+
+			inst := &mm.instances[idx]
+
+			if inst.Alive && inst.DefNumber == ml.MonsterID {
+				existingCount++
+			}
+		}
+
+		/* 		fmt.Printf(
+			"[SPAWN] Room=%d Monster=%d Count=%d Max=%d Weight=%d\n",
+			roomNum, ml.MonsterID, existingCount,
+			ml.MaxCount, ml.Probability,
+		) */
+
+		if existingCount >= ml.MaxCount {
+			continue
+		}
+
+		if ml.Probability <= 0 {
+			continue
+		}
+
+		candidates = append(
+			candidates,
+			candidate{
+				monsterID: ml.MonsterID,
+				weight:    ml.Probability,
+			},
+		)
+
+		totalWeight += ml.Probability
+	}
+
+	// The generation roll succeeded, but there is nothing eligible
+	// to generate because everything is capped or invalid.
+	if len(candidates) == 0 || totalWeight <= 0 {
+
+		/* 		fmt.Printf(
+			"[SPAWN] Room=%d No eligible candidates. Resetting cycle.\n",
+			roomNum,
+		) */
+
+		mm.roomSpawnTicks[roomNum] = 0
+		mm.mu.Unlock()
+		return
+	}
+
+	// ------------------------------------------------------------
+	// WEIGHTED MLIST SELECTION
+	// ------------------------------------------------------------
+
+	weightRoll := rand.Intn(totalWeight)
+
+	chosenID := 0
+
+	for _, candidate := range candidates {
+		if weightRoll < candidate.weight {
+			chosenID = candidate.monsterID
+			break
+		}
+
+		weightRoll -= candidate.weight
+	}
+
+	if chosenID == 0 {
+
+		mm.roomSpawnTicks[roomNum] = 0
+		mm.mu.Unlock()
+		return
+	}
+
+	def := e.monsters[chosenID]
+	if def == nil {
+
+		mm.roomSpawnTicks[roomNum] = 0
+		mm.mu.Unlock()
+		return
+	}
+
+	// ------------------------------------------------------------
+	// CREATE ONE MONSTER
+	// ------------------------------------------------------------
+
+	hp := def.Body
+
+	if def.ExtraBody > 0 {
+		hp += rand.Intn(def.ExtraBody/2+1) + def.ExtraBody/2
+	}
+
+	inst := MonsterInstance{
+		ID:              mm.nextID,
+		DefNumber:       chosenID,
+		RoomNumber:      roomNum,
+		Alive:           true,
+		CurrentHP:       hp,
+		DefenseBonus:    monsterPsiDefenseBonus(def.Disciplines),
+		TargetMonsterID: -1,
+		Mana:            def.Mana,
+		Hidden:          def.HideSkill > 0 && rand.Intn(100) < def.HideSkill,
+	}
+
+	idx := len(mm.instances)
+
+	mm.instances = append(mm.instances, inst)
+	mm.monstersByRoom[roomNum] = append(
+		mm.monstersByRoom[roomNum],
+		idx,
+	)
+
+	mm.nextID++
+
+	// Successful generation ends the cycle.
+	mm.roomSpawnTicks[roomNum] = 0
+
+	// Don't hold the manager mutex while broadcasting.
+	mm.mu.Unlock()
+
+	/* 	fmt.Printf(
+		"[SPAWN] Room=%d Generated %s ID=%d HP=%d Hidden=%t\n",
+		roomNum,
+		FormatMonsterName(def, e.monAdjs),
+		inst.ID,
+		inst.CurrentHP,
+		inst.Hidden,
+	) */
+
+	// ------------------------------------------------------------
+	// GENERATION TEXT
+	// ------------------------------------------------------------
+
+	if e.localRoomBroadcast == nil || inst.Hidden {
+		return
+	}
+
+	genText := def.TextOverrides["TEXG"]
+
+	if genText != "" {
+		e.localRoomBroadcast(
+			roomNum,
+			[]string{genText},
+		)
+		return
+	}
+
+	name := FormatMonsterName(def, e.monAdjs)
+	article := articleFor(name, def.Unique)
+
+	e.localRoomBroadcast(
+		roomNum,
+		[]string{
+			fmt.Sprintf(
+				"%s%s appears.",
+				capArticle(article),
+				name,
+			),
+		},
+	)
+}
+
+func (e *GameEngine) StartMonsterSpawnLoop() {
+
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+
+		for range ticker.C {
+
+			e.monsterSpawnTick()
+		}
+	}()
+}
+
+func (e *GameEngine) monsterSpawnTick() {
+	if e.monsterMgr == nil || e.sessions == nil {
+		return
+	}
+
+	roomSet := make(map[int]bool)
+
+	for _, p := range e.sessions.OnlinePlayers() {
+		if p.Dead || p.GMInvis {
+			continue
+		}
+
+		roomSet[p.RoomNumber] = true
+
+		e.monsterMgr.mu.Lock()
+		e.monsterMgr.roomLastPlayer[p.RoomNumber] = time.Now()
+		e.monsterMgr.mu.Unlock()
+	}
+
+	for roomNum := range roomSet {
+		e.generateMonsterForRoom(roomNum)
+	}
+}
+
+//end new code
+
 // SpawnOne creates a single monster instance in a room. hp should include ExtraBody.
-func (mm *monsterManager) SpawnOne(defNum, roomNum, hp int) {
+func (mm *monsterManager) SpawnOne(defNum, roomNum, hp int, mana int) *MonsterInstance {
 	mm.mu.Lock()
 	defer mm.mu.Unlock()
-	inst := MonsterInstance{ID: mm.nextID, DefNumber: defNum, RoomNumber: roomNum, Alive: true, CurrentHP: hp}
+
+	inst := MonsterInstance{
+		ID:              mm.nextID,
+		DefNumber:       defNum,
+		RoomNumber:      roomNum,
+		Alive:           true,
+		CurrentHP:       hp,
+		TargetMonsterID: -1, // no monster target by default
+		Mana:            mana,
+	}
+
 	idx := len(mm.instances)
 	mm.instances = append(mm.instances, inst)
 	mm.monstersByRoom[roomNum] = append(mm.monstersByRoom[roomNum], idx)
 	mm.nextID++
+
+	return &mm.instances[idx]
 }
 
 // lastSpawnedID returns the ID of the most recently spawned monster.
@@ -233,6 +607,26 @@ func (mm *monsterManager) AllMonstersInRoom(roomNum int) []MonsterInstance {
 	return result
 }
 
+func (mm *monsterManager) MarkSkinned(instanceID int) bool {
+	mm.mu.Lock()
+	defer mm.mu.Unlock()
+
+	for i := range mm.instances {
+		if mm.instances[i].ID != instanceID {
+			continue
+		}
+
+		if mm.instances[i].Skinned {
+			return false
+		}
+
+		mm.instances[i].Skinned = true
+		return true
+	}
+
+	return false
+}
+
 // moveMonster moves a monster instance to a new room. Must be called under lock.
 func (mm *monsterManager) moveMonster(idx int, newRoom int) {
 	oldRoom := mm.instances[idx].RoomNumber
@@ -271,34 +665,56 @@ func (e *GameEngine) MonsterLookLines(roomNum int) []string {
 	if e.monsterMgr == nil {
 		return nil
 	}
+
 	monsters := e.monsterMgr.AllMonstersInRoom(roomNum)
 	if len(monsters) == 0 {
 		return nil
 	}
+
 	var names []string
+
 	for _, inst := range monsters {
+
+		// Hidden and invisible monsters are not shown in LOOK.
+		if inst.Hidden || inst.HasStatEffect(InvisibilityEffect) {
+			continue
+		}
+
 		def := e.monsters[inst.DefNumber]
 		if def == nil {
 			continue
 		}
+
 		name := FormatMonsterName(def, e.monAdjs)
+
 		if !inst.Alive {
 			name += " (dead)"
 		}
+
 		article := articleFor(name, def.Unique)
 		names = append(names, article+name)
 	}
+
 	if len(names) == 0 {
 		return nil
 	}
-	// Join with commas and "and": "a priest, a trader and a merchant"
+
+	// Join with commas and "and":
+	// "a priest, a trader and a merchant"
 	var joined string
+
 	if len(names) == 1 {
 		joined = names[0]
 	} else {
-		joined = strings.Join(names[:len(names)-1], ", ") + " and " + names[len(names)-1]
+		joined = strings.Join(
+			names[:len(names)-1],
+			", ",
+		) + " and " + names[len(names)-1]
 	}
-	return []string{"You also see " + joined + "."}
+
+	return []string{
+		"You also see " + joined + ".",
+	}
 }
 
 // directionNames maps exit keys to direction words for monster movement text.
@@ -322,10 +738,11 @@ func (e *GameEngine) StartMonsterLoop() {
 			if tick%20 == 0 {
 				e.cleanupCorpses()
 			}
+			// commented out while we try the new spawn code
 			// Periodic respawn check near players every ~30 seconds
-			if tick%10 == 0 {
-				e.respawnNearPlayers()
-			}
+			//if tick%10 == 0 {
+			//	e.respawnNearPlayers()
+			//}
 			// Unload distant monsters every ~2 minutes
 			if tick%40 == 0 {
 				e.unloadDistantMonsters()
@@ -383,6 +800,12 @@ func (e *GameEngine) unloadDistantMonsters() {
 	for i := range e.monsterMgr.instances {
 		inst := &e.monsterMgr.instances[i]
 		if !inst.Alive {
+			continue
+		}
+
+		// Summoned creatures are controlled by their summoner
+		// and should not be removed by distant-room cleanup.
+		if inst.ControlType == "SUMMONED" {
 			continue
 		}
 
@@ -457,6 +880,7 @@ func (e *GameEngine) monsterTick(tick int) {
 
 	for idx := range e.monsterMgr.instances {
 		inst := &e.monsterMgr.instances[idx]
+
 		if !inst.Alive || inst.Sedated {
 			continue
 		}
@@ -466,127 +890,1290 @@ func (e *GameEngine) monsterTick(tick int) {
 			continue
 		}
 
-		// Speed determines action frequency: speed 1 = every tick, speed 3 (default) = every 3 ticks
+		name := FormatMonsterName(def, e.monAdjs)
+		article := articleFor(name, def.Unique)
+
+		// ------------------------------------------------------------
+		// TEMPORARY EFFECTS
+		// ------------------------------------------------------------
+
+		expiredEffects := inst.RemoveExpiredStatEffects()
+
+		for _, effect := range expiredEffects {
+
+			switch effect.Stat {
+
+			case StunnedEffect:
+				if !inst.HasStatEffect(StunnedEffect) {
+					inst.Stunned = false
+
+					e.localRoomBroadcast(
+						inst.RoomNumber,
+						[]string{
+							fmt.Sprintf(
+								"%s%s is no longer stunned.",
+								capArticle(article),
+								name,
+							),
+						},
+					)
+				}
+
+			case FearEffect:
+				e.localRoomBroadcast(
+					inst.RoomNumber,
+					[]string{
+						fmt.Sprintf(
+							"The %s is no longer afraid.",
+							name,
+						),
+					},
+				)
+
+			case CharmEffect:
+				e.localRoomBroadcast(
+					inst.RoomNumber,
+					[]string{
+						fmt.Sprintf(
+							"The %s no longer looks quite so friendly.",
+							name,
+						),
+					},
+				)
+
+			case SleepEffect:
+				if !inst.HasStatEffect(SleepEffect) {
+					e.localRoomBroadcast(
+						inst.RoomNumber,
+						[]string{
+							fmt.Sprintf(
+								"%s%s wakes up.",
+								capArticle(article),
+								name,
+							),
+						},
+					)
+				}
+			}
+		}
+
+		// ------------------------------------------------------------
+		// ACTION SPEED
+		// ------------------------------------------------------------
+
 		speed := def.Speed
 		if speed <= 0 {
 			speed = 3
 		}
-		if tick%speed != 0 {
+
+		// Haste and Slow modify the monster's action frequency.
+		if inst.HasStatEffect(HasteBuff) {
+			speed = max(1, speed/2)
+		} else if inst.HasStatEffect(SlowDebuff) {
+			speed *= 2
+		}
+
+		// Stunned monsters cannot perform any actions.
+		if inst.HasStatEffect(StunnedEffect) {
+			if tick%speed == 0 {
+				e.localRoomBroadcast(
+					inst.RoomNumber,
+					[]string{
+						fmt.Sprintf(
+							"%s%s is stunned and does nothing.",
+							capArticle(article),
+							name,
+						),
+					},
+				)
+			}
+
 			continue
 		}
 
-		// If monster is in combat, process combat instead of wandering/texting
-		if inst.Target != "" {
+		// ------------------------------------------------------------
+		// SLEEP
+		//
+		// Sleeping monsters cannot move, attack or cast spells.
+		// Each action cycle provides a chance to wake up.
+		// ------------------------------------------------------------
+
+		if inst.HasStatEffect(SleepEffect) {
+
+			if tick%speed == 0 {
+
+				roll := rand.Intn(100)
+
+				switch {
+
+				case roll < 5:
+					inst.RemoveStatEffect(SleepEffect)
+
+					e.localRoomBroadcast(
+						inst.RoomNumber,
+						[]string{
+							fmt.Sprintf(
+								"%s%s wakes up.",
+								capArticle(article),
+								name,
+							),
+						},
+					)
+
+					// TODO: Monster remains lying down
+					// until it spends an action standing.
+
+				case roll < 15:
+					e.localRoomBroadcast(
+						inst.RoomNumber,
+						[]string{
+							fmt.Sprintf(
+								"%s%s snores softly.",
+								capArticle(article),
+								name,
+							),
+						},
+					)
+				}
+			}
+
+			continue
+		}
+
+		// Commanded creatures do nothing autonomously unless they
+		// have been explicitly ordered to attack another monster.
+		if inst.CommanderID != "" &&
+			inst.TargetMonsterID < 0 {
+			continue
+		}
+
+		// ------------------------------------------------------------
+		// WAITING FOR NEXT ACTION
+		// ------------------------------------------------------------
+
+		if tick%speed != 0 {
+
+			// While waiting for the monster's next action tick,
+			// occasionally emit ambient TEX1-TEX4 flavor text.
+			if rand.Intn(100) < 8 {
+				var texts []string
+
+				for _, key := range []string{
+					"TEX1",
+					"TEX2",
+					"TEX3",
+					"TEX4",
+				} {
+					if t, ok := def.TextOverrides[key]; ok && t != "" {
+						texts = append(texts, t)
+					}
+				}
+
+				if len(texts) > 0 {
+					msg := texts[rand.Intn(len(texts))]
+
+					e.localRoomBroadcast(
+						inst.RoomNumber,
+						[]string{msg},
+					)
+				}
+			}
+
+			continue
+		}
+
+		// ------------------------------------------------------------
+		// POSTURE
+		//
+		// A lying monster must spend an action standing up.
+		// ------------------------------------------------------------
+
+		if inst.Position != 0 && inst.Position != 4 {
+
+			inst.Position = 0
+
+			e.localRoomBroadcast(
+				inst.RoomNumber,
+				[]string{
+					fmt.Sprintf(
+						"%s%s stands up.",
+						capArticle(article),
+						name,
+					),
+				},
+			)
+
+			continue
+		}
+
+		// ------------------------------------------------------------
+		// CHARM
+		//
+		// Charmed monsters remain peaceful and take no hostile
+		// actions. Occasionally show a little flavor text instead.
+		// ------------------------------------------------------------
+
+		if inst.HasStatEffect(CharmEffect) {
+			if rand.Intn(100) < 20 {
+
+				e.localRoomBroadcast(
+					inst.RoomNumber,
+					[]string{
+						fmt.Sprintf(
+							"The %s smiles warmly at you.",
+							name,
+						),
+					},
+				)
+			}
+
+			continue
+		}
+
+		// ------------------------------------------------------------
+		// COMBAT
+		//
+		// A monster may now be fighting either:
+		//   Target          = player
+		//   TargetMonsterID = monster
+		// ------------------------------------------------------------
+
+		if inst.Target != "" || inst.TargetMonsterID >= 0 {
 			e.monsterCombatTick(inst, def)
 			continue
 		}
 
-		name := FormatMonsterName(def, e.monAdjs)
+		// ------------------------------------------------------------
+		// AUTONOMOUS AGGRO
+		//
+		// Only acquire a player if the monster has NO target at all.
+		// ------------------------------------------------------------
 
-		// Hostile monsters without a target — look for players in room
-		if def.Strategy >= 301 && inst.Target == "" {
+		if def.Strategy >= 301 &&
+			inst.Target == "" &&
+			inst.TargetMonsterID < 0 {
+
 			if e.sessions != nil {
 				for _, p := range e.sessions.OnlinePlayers() {
-					if p.RoomNumber == inst.RoomNumber && !p.Dead && !p.Hidden && !p.GMInvis {
-						inst.Target = p.FirstName
-						if e.sendToPlayer != nil {
-							e.sendToPlayer(p.FirstName, []string{fmt.Sprintf("A %s snarls and attacks you!", name)})
-						}
-						break
+					if p.RoomNumber != inst.RoomNumber ||
+						p.Dead ||
+						p.Hidden ||
+						p.Invisible ||
+						p.GMInvis {
+						continue
 					}
+
+					inst.Target = p.FirstName
+
+					// Only establish player-side engagement if the player
+					// isn't already engaged with another opponent.
+					if p.CombatTarget == nil || !p.Joined {
+						p.CombatTarget = &CombatTarget{
+							IsMonster: true,
+							MonsterID: inst.ID,
+						}
+						p.Joined = true
+					}
+
+					if e.sendToPlayer != nil && !inst.Hidden {
+						e.sendToPlayer(
+							p.FirstName,
+							[]string{
+								fmt.Sprintf(
+									"A %s snarls and attacks you!",
+									name,
+								),
+							},
+						)
+					}
+
+					break
 				}
 			}
+
 			if inst.Target != "" {
-				continue // start combat next tick
+				continue // start combat next action tick
 			}
 		}
 
-		// Random text (TEX1-4): ~8% chance per action tick
+		// ------------------------------------------------------------
+		// RANDOM MONSTER TEXT
+		// ------------------------------------------------------------
+
 		if rand.Intn(100) < 8 {
 			var texts []string
-			for _, key := range []string{"TEX1", "TEX2", "TEX3", "TEX4"} {
+
+			for _, key := range []string{
+				"TEX1",
+				"TEX2",
+				"TEX3",
+				"TEX4",
+			} {
 				if t, ok := def.TextOverrides[key]; ok && t != "" {
 					texts = append(texts, t)
 				}
 			}
+
 			if len(texts) > 0 {
 				msg := texts[rand.Intn(len(texts))]
-				e.localRoomBroadcast(inst.RoomNumber, []string{msg})
+
+				e.localRoomBroadcast(
+					inst.RoomNumber,
+					[]string{msg},
+				)
 			}
 		}
 
-		// Wandering: ~5% chance per action tick for non-hostile, non-combat monsters
-		if def.Strategy < 301 && inst.Target == "" && rand.Intn(100) < 5 {
-			room := e.rooms[inst.RoomNumber]
-			if room == nil {
-				continue
-			}
+		// ------------------------------------------------------------
+		// WANDERING
+		//
+		// Never wander while fighting either a player or monster.
+		// ------------------------------------------------------------
 
-			// Collect valid exits
-			type exitInfo struct {
-				dir    string
-				destID int
-			}
-			var exits []exitInfo
-			for dir, destID := range room.Exits {
-				if destID > 0 {
-					// Non-flying monsters can't use ABOVE exits
-					if strings.EqualFold(dir, "ABOVE") || strings.EqualFold(dir, "UP") {
+		if inst.Target == "" &&
+			inst.TargetMonsterID < 0 {
+
+			wanderRoll := rand.Intn(100)
+
+			// Only log successful wander rolls so we don't flood the console.
+			if wanderRoll < 6 {
+
+				room := e.rooms[inst.RoomNumber]
+				if room == nil {
+					continue
+				}
+
+				type exitInfo struct {
+					dir    string
+					destID int
+				}
+
+				var exits []exitInfo
+
+				for dir, destID := range room.Exits {
+					if destID <= 0 {
 						continue
 					}
-					exits = append(exits, exitInfo{dir, destID})
-				}
-			}
-			if len(exits) == 0 {
-				continue
-			}
 
-			// Pick a random exit
-			chosen := exits[rand.Intn(len(exits))]
-			destRoom := e.rooms[chosen.destID]
-			if destRoom == nil {
-				continue
-			}
+					// Non-flying monsters can't use vertical exits.
+					if strings.EqualFold(dir, "ABOVE") ||
+						strings.EqualFold(dir, "UP") {
+						continue
+					}
 
-			dirName := directionNames[chosen.dir]
-			if dirName == "" {
-				dirName = strings.ToLower(chosen.dir)
-			}
+					exits = append(
+						exits,
+						exitInfo{
+							dir:    dir,
+							destID: destID,
+						},
+					)
+				}
 
-			// Departure message
-			moveText := def.TextOverrides["TEXM"]
-			if moveText != "" {
-				e.localRoomBroadcast(inst.RoomNumber, []string{moveText + " " + dirName + "."})
-			} else {
-				article := "A"
-				if len(name) > 0 && strings.ContainsRune("aeiouAEIOU", rune(name[0])) {
-					article = "An"
+				if len(exits) == 0 {
+					continue
 				}
-				if def.Unique {
-					e.localRoomBroadcast(inst.RoomNumber, []string{fmt.Sprintf("%s wanders %s.", name, dirName)})
-				} else {
-					e.localRoomBroadcast(inst.RoomNumber, []string{fmt.Sprintf("%s %s wanders %s.", article, name, dirName)})
-				}
-			}
 
-			// Move the monster
-			e.monsterMgr.moveMonster(idx, chosen.destID)
+				chosen := exits[rand.Intn(len(exits))]
 
-			// Arrival message
-			entryText := def.TextOverrides["TEXE"]
-			if entryText != "" {
-				e.localRoomBroadcast(chosen.destID, []string{entryText})
-			} else {
-				article := "A"
-				if len(name) > 0 && strings.ContainsRune("aeiouAEIOU", rune(name[0])) {
-					article = "An"
+				if !e.moveMonsterDirection(
+					idx,
+					inst,
+					def,
+					chosen.dir,
+				) {
+
+					continue
 				}
-				if def.Unique {
-					e.localRoomBroadcast(chosen.destID, []string{fmt.Sprintf("%s has arrived.", name)})
-				} else {
-					e.localRoomBroadcast(chosen.destID, []string{fmt.Sprintf("%s %s has arrived.", article, name)})
-				}
+
 			}
 		}
 	}
+}
+
+func (e *GameEngine) chooseMonsterSpell(inst *MonsterInstance, def *gameworld.MonsterDef) *SpellDef {
+
+	if inst == nil || def == nil {
+		return nil
+	}
+
+	var choices []*SpellDef
+
+	for _, spellID := range def.Spells {
+		spell := FindSpellByID(spellID)
+		if spell == nil {
+			continue
+		}
+
+		// Monster cannot cast above its configured cast level.
+		//if def.CastLevel > 0 && spell.Level > def.CastLevel {
+		//	continue
+		//	}
+
+		// Must currently have enough mana.
+		if inst.Mana < spell.ManaCost {
+			continue
+		}
+
+		// Monsters can cast damage, debuff, and self-buff spells.
+		if spell.Effect != "damage" &&
+			spell.Effect != "debuff" &&
+			spell.Effect != "buff" {
+			continue
+		}
+
+		choices = append(choices, spell)
+	}
+
+	if len(choices) == 0 {
+		return nil
+	}
+
+	return choices[rand.Intn(len(choices))]
+}
+
+func (e *GameEngine) beginMonsterSpell(inst *MonsterInstance, def *gameworld.MonsterDef, spell *SpellDef) string {
+
+	inst.PreparedSpell = spell.ID
+	inst.SpellReadyAt = time.Now().Add(
+		time.Duration(spell.CastTime) * time.Second,
+	)
+
+	name := FormatMonsterName(def, e.monAdjs)
+	article := articleFor(name, def.Unique)
+	monsterName := capArticle(article) + name
+
+	// TEXS appears to be the monster's preparation/incantation text.
+	if msg := def.TextOverrides["TEXS"]; msg != "" {
+		return msg
+	}
+
+	return fmt.Sprintf("%s incants a spell.", monsterName)
+}
+
+func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.MonsterDef, player *Player, spell *SpellDef) ([]string, []string) {
+
+	if inst == nil || def == nil || player == nil || spell == nil {
+		return nil, nil
+	}
+
+	name := FormatMonsterName(def, e.monAdjs)
+	article := articleFor(name, def.Unique)
+	monsterName := capArticle(article) + name
+
+	var playerMsgs []string
+	var roomMsgs []string
+
+	// If mana was drained while preparing, the spell cannot be released.
+	if inst.Mana < spell.ManaCost {
+		msg := fmt.Sprintf(
+			"%s's spell fades before it can be released.",
+			monsterName,
+		)
+
+		roomMsgs = append(roomMsgs, msg)
+		return playerMsgs, roomMsgs
+	}
+
+	// Mana is spent on release, even if the casting roll fails.
+	inst.Mana -= spell.ManaCost
+
+	// ------------------------------------------------------------
+	// DETERMINE TARGET / CAST CHANCE
+	// ------------------------------------------------------------
+
+	selfCast := spell.Effect == "buff"
+
+	var castChance int
+
+	if selfCast {
+		// Buff spells are cast by the monster on itself.
+		roomMsgs = append(
+			roomMsgs,
+			fmt.Sprintf(
+				"%s gestures.",
+				monsterName,
+			),
+		)
+
+		// Self-cast buffs are not opposed by the player's
+		// innate magic resistance.
+		castChance = 50 + def.SpellSkill
+	} else {
+		// Offensive/targeted spell.
+		roomMsgs = append(
+			roomMsgs,
+			fmt.Sprintf(
+				"%s gestures at %s.",
+				monsterName,
+				player.FirstName,
+			),
+		)
+
+		// Monster spellcasting is opposed by the target's innate
+		// level-based magic resistance.
+		//
+		// SPELLSKILL is already stored on the 5%-per-level scale.
+		//
+		// Equal skill/level:
+		//   SPELLSKILL 75 vs level 15
+		//   50 + 75 - (15 * 5) = 50%
+		magicResistance := player.Level * 5
+
+		for _, effect := range player.ActiveStatEffects {
+			if effect.Stat == MagicResistance {
+				magicResistance += effect.Modifier
+			}
+		}
+
+		castChance = 50 + def.SpellSkill - magicResistance
+	}
+
+	if castChance < 5 {
+		castChance = 5
+	}
+
+	if castChance > 95 {
+		castChance = 95
+	}
+
+	roll := rand.Intn(100) + 1
+
+	if roll > castChance {
+		failMsg := def.TextOverrides["TEXQ"]
+
+		if failMsg == "" {
+			failMsg = fmt.Sprintf(
+				"%s's spell fizzles.",
+				monsterName,
+			)
+		}
+
+		roomMsgs = append(roomMsgs, failMsg)
+		return playerMsgs, roomMsgs
+	}
+
+	// ------------------------------------------------------------
+	// BUFF SPELL
+	// ------------------------------------------------------------
+
+	if spell.Effect == "buff" {
+		switch spell.StatusType {
+
+		case InvisibilityEffect:
+			// Do not stack Invisibility.
+			if inst.HasStatEffect(InvisibilityEffect) {
+				return playerMsgs, roomMsgs
+			}
+
+			inst.ApplyStatEffect(
+				spell.ID,
+				EffectSourceSpell,
+				InvisibilityEffect,
+				spell.DefBonus,
+				spell.Duration,
+				spell.Ticks,
+			)
+
+			releaseMsg := def.TextOverrides["TEXL"]
+			if releaseMsg == "" {
+				releaseMsg = fmt.Sprintf(
+					"%s fades from view.",
+					monsterName,
+				)
+			}
+
+			roomMsgs = append(roomMsgs, releaseMsg)
+
+			return playerMsgs, roomMsgs
+		}
+
+		// Generic fallback for monster buff spells that do not
+		// yet have special behavior.
+		releaseMsg := def.TextOverrides["TEXL"]
+
+		if releaseMsg == "" {
+			releaseMsg = fmt.Sprintf(
+				"%s casts %s on itself.",
+				monsterName,
+				spell.Name,
+			)
+		}
+
+		roomMsgs = append(roomMsgs, releaseMsg)
+
+		return playerMsgs, roomMsgs
+	}
+
+	// ------------------------------------------------------------
+	// DEBUFF SPELL
+	// ------------------------------------------------------------
+
+	if spell.Effect == "debuff" {
+		switch spell.ID {
+
+		case 127: // Web
+			if _, ok := player.HasStatEffect(RestrainedEffect); ok {
+				roomMsgs = append(roomMsgs, "Nothing happens.")
+				return playerMsgs, roomMsgs
+			}
+
+			player.ApplyStatEffect(
+				spell.ID,
+				EffectRestrained,
+				RestrainedEffect,
+				spell.DefBonus,
+				spell.Duration,
+				0,
+			)
+
+			releaseMsg := def.TextOverrides["TEXL"]
+			if releaseMsg == "" {
+				releaseMsg = fmt.Sprintf(
+					"%s casts Web.",
+					monsterName,
+				)
+			}
+
+			roomMsgs = append(roomMsgs, releaseMsg)
+
+			playerMsgs = append(
+				playerMsgs,
+				"You are covered with strands of sticky webbing!",
+			)
+
+			return playerMsgs, roomMsgs
+
+		case 500: // Plant Snare
+			if _, ok := player.HasStatEffect(RestrainedEffect); ok {
+				roomMsgs = append(roomMsgs, "Nothing happens.")
+				return playerMsgs, roomMsgs
+			}
+
+			player.ApplyStatEffect(
+				spell.ID,
+				EffectSourceSpell,
+				RestrainedEffect,
+				spell.DefBonus,
+				spell.Duration,
+				0,
+			)
+
+			releaseMsg := def.TextOverrides["TEXL"]
+			if releaseMsg == "" {
+				releaseMsg = fmt.Sprintf(
+					"%s casts Plant Snare.",
+					monsterName,
+				)
+			}
+
+			roomMsgs = append(roomMsgs, releaseMsg)
+
+			playerMsgs = append(
+				playerMsgs,
+				"Thick vines and roots coil around you, holding you fast!",
+			)
+
+			return playerMsgs, roomMsgs
+
+		case 200: // Fear
+			if _, ok := player.HasStatEffect(FearEffect); ok {
+				roomMsgs = append(roomMsgs, "Nothing happens.")
+				return playerMsgs, roomMsgs
+			}
+
+			player.ApplyStatEffect(
+				spell.ID,
+				EffectSourceSpell,
+				FearEffect,
+				spell.DefBonus,
+				spell.Duration,
+				spell.Ticks,
+			)
+
+			releaseMsg := def.TextOverrides["TEXL"]
+			if releaseMsg == "" {
+				releaseMsg = fmt.Sprintf(
+					"%s casts Fear.",
+					monsterName,
+				)
+			}
+
+			roomMsgs = append(roomMsgs, releaseMsg)
+
+			playerMsgs = append(
+				playerMsgs,
+				"You are overcome with fear!",
+			)
+
+			return playerMsgs, roomMsgs
+
+		case 201: // Charm
+			if _, ok := player.HasStatEffect(CharmEffect); ok {
+				roomMsgs = append(roomMsgs, "Nothing happens.")
+				return playerMsgs, roomMsgs
+			}
+
+			player.ApplyStatEffect(
+				spell.ID,
+				EffectSourceSpell,
+				CharmEffect,
+				spell.DefBonus,
+				spell.Duration,
+				spell.Ticks,
+			)
+
+			if spell.StatusMsg != "" {
+				roomMsgs = append(
+					roomMsgs,
+					formatStatusMsg(
+						spell.StatusMsg,
+						monsterName,
+						player.FirstName,
+						false,
+					),
+				)
+			} else {
+				roomMsgs = append(
+					roomMsgs,
+					fmt.Sprintf(
+						"%s gets a friendly look.",
+						player.FirstName,
+					),
+				)
+			}
+
+			return playerMsgs, roomMsgs
+
+		default:
+			if _, ok := player.HasStatEffect(spell.StatusType); ok {
+				roomMsgs = append(roomMsgs, "Nothing happens.")
+				return playerMsgs, roomMsgs
+			}
+
+			player.ApplyStatEffect(
+				spell.ID,
+				EffectSourceSpell,
+				spell.StatusType,
+				spell.DefBonus,
+				spell.Duration,
+				spell.Ticks,
+			)
+
+			if spell.StatusMsg != "" {
+				playerMsgs = append(
+					playerMsgs,
+					formatStatusMsg(
+						spell.StatusMsg,
+						monsterName,
+						"you",
+						false,
+					),
+				)
+
+				roomMsgs = append(
+					roomMsgs,
+					formatStatusMsg(
+						spell.StatusMsg,
+						monsterName,
+						player.FirstName,
+						false,
+					),
+				)
+			}
+
+			return playerMsgs, roomMsgs
+		}
+	}
+
+	// ------------------------------------------------------------
+	// DAMAGE SPELL
+	// ------------------------------------------------------------
+
+	if spell.Effect != "damage" {
+		return playerMsgs, roomMsgs
+	}
+
+	var dmg int
+
+	if spell.ID == 220 || spell.ID == 221 {
+		// Dancing weapons use the monster's spell skill
+		// in place of the player's Empathy bonus.
+		dmg = rand.Intn(spell.DmgMax) + 1
+		dmg += def.SpellSkill / 10
+	} else {
+		dmg = spell.DmgMin
+
+		if spell.DmgMax > spell.DmgMin {
+			dmg += rand.Intn(
+				spell.DmgMax - spell.DmgMin + 1,
+			)
+		}
+	}
+
+	damageType := strings.ToUpper(spell.DmgType)
+
+	// ------------------------------------------------------------
+	// ELEMENTAL RESISTANCE
+	// ------------------------------------------------------------
+
+	switch damageType {
+
+	case "HEAT", "FIRE", "BURN":
+		resistance := player.EffectiveStat(HeatResistance)
+
+		if resistance < 0 {
+			resistance = 0
+		}
+
+		if resistance > 100 {
+			resistance = 100
+		}
+
+		dmg = dmg * (100 - resistance) / 100
+
+	case "COLD", "ICE":
+		resistance := player.EffectiveStat(ColdResistance)
+
+		if resistance < 0 {
+			resistance = 0
+		}
+
+		if resistance > 100 {
+			resistance = 100
+		}
+
+		dmg = dmg * (100 - resistance) / 100
+	}
+
+	wasConscious := player.BodyPoints > 0
+
+	player.BodyPoints -= dmg
+
+	// ------------------------------------------------------------
+	// DAMAGE BREAKS CHARM AND SLEEP
+	// ------------------------------------------------------------
+
+	if dmg > 0 {
+		if player.RemoveStatEffect(CharmEffect) {
+			playerMsgs = append(
+				playerMsgs,
+				"The pain snaps you out of the charm.",
+			)
+		}
+
+		if player.RemoveStatEffect(SleepEffect) {
+			playerMsgs = append(playerMsgs, "You Awaken!")
+			player.Sleeping = false
+		}
+	}
+
+	// ------------------------------------------------------------
+	// SPELL INTERRUPTION
+	// ------------------------------------------------------------
+
+	disruptedSpell := e.tryInterruptPlayerSpell(player)
+
+	if disruptedSpell {
+		playerMsgs = append(
+			playerMsgs,
+			"Your spell is disrupted!",
+		)
+	}
+
+	// The initial knockout cannot take the player below 0.
+	// Damage received while already unconscious can.
+	if wasConscious && player.BodyPoints < 0 {
+		player.BodyPoints = 0
+	}
+
+	bodytype := "HUMAN"
+
+	if player.WolfForm {
+		bodytype = "ANIMAL"
+	}
+
+	part := randomBodyPart(
+		bodytype,
+		nil,
+		e.bodyPartDefs,
+		e.bodyTypeDefs,
+		0,
+	)
+
+	severity := damageSeverity(dmg)
+
+	damageNoun := "blast"
+
+	switch damageType {
+
+	case "SLASHING":
+		damageNoun = "slash"
+
+	case "HEAT", "FIRE", "BURN":
+		damageNoun = "burn"
+
+	case "COLD", "ICE":
+		damageNoun = "blast"
+
+	case "ELECTRIC", "LIGHTNING":
+		damageNoun = "shock"
+
+	case "CRUSHING":
+		damageNoun = "strike"
+	}
+
+	playerMsgs = append(
+		playerMsgs,
+		fmt.Sprintf(
+			"%s %s to %s. [%d Damage]",
+			severity,
+			damageNoun,
+			part.Name,
+			dmg,
+		),
+	)
+
+	// ------------------------------------------------------------
+	// DAMAGE SPELL RELEASE MESSAGE
+	// ------------------------------------------------------------
+
+	if spell.StatusMsg != "" {
+		roomMsgs = append(
+			roomMsgs,
+			formatStatusMsg(
+				spell.StatusMsg,
+				monsterName,
+				player.FirstName,
+				false,
+			),
+		)
+	} else {
+		roomMsgs = append(
+			roomMsgs,
+			fmt.Sprintf(
+				"%s casts %s at %s.",
+				monsterName,
+				spell.Name,
+				player.FirstName,
+			),
+		)
+	}
+
+	// ------------------------------------------------------------
+	// SPECTACULAR SUCCESS: STUN AND KNOCKDOWN
+	// ------------------------------------------------------------
+
+	if roll <= 5 &&
+		dmg > 0 &&
+		player.BodyPoints > 0 &&
+		!player.Dead &&
+		!player.Unconscious {
+
+		effectRoll := rand.Intn(100)
+
+		stunned := effectRoll < 60 ||
+			(effectRoll >= 65 && effectRoll < 70)
+
+		knockedDown := effectRoll >= 60 && effectRoll < 70
+
+		if stunned && !player.Stunned {
+			player.Stunned = true
+
+			player.ApplyStatEffect(
+				0,
+				EffectStunned,
+				StunnedEffect,
+				-20,
+				10*time.Second,
+				0,
+			)
+
+			playerMsgs = append(
+				playerMsgs,
+				"You are stunned!",
+			)
+
+			roomMsgs = append(
+				roomMsgs,
+				fmt.Sprintf(
+					"%s is stunned!",
+					e.playerDisplayName(player),
+				),
+			)
+		}
+
+		if knockedDown && player.Position != 2 {
+			player.Position = 2
+
+			playerMsgs = append(
+				playerMsgs,
+				"You are knocked to the ground!",
+			)
+
+			roomMsgs = append(
+				roomMsgs,
+				fmt.Sprintf(
+					"%s is knocked to the ground!",
+					e.playerDisplayName(player),
+				),
+			)
+		}
+	}
+
+	// ------------------------------------------------------------
+	// PLAYER DEATH
+	// ------------------------------------------------------------
+
+	if player.BodyPoints <= 0 {
+		if e.isArenaRoom(player.RoomNumber) {
+			player.BodyPoints = 1
+
+			playerMsgs = append(
+				playerMsgs,
+				"The arena's enchantment prevents your death!",
+			)
+		} else {
+			deathMsgs := e.handlePlayerDeath(
+				player,
+				name,
+			)
+
+			playerMsgs = append(
+				playerMsgs,
+				deathMsgs...,
+			)
+
+			roomMsgs = append(
+				roomMsgs,
+				fmt.Sprintf(
+					"%s slays %s!",
+					monsterName,
+					player.FirstName,
+				),
+			)
+		}
+	}
+
+	return playerMsgs, roomMsgs
+}
+
+func (e *GameEngine) moveMonsterDirection(idx int, inst *MonsterInstance, def *gameworld.MonsterDef, dir string) bool {
+	room := e.rooms[inst.RoomNumber]
+	if room == nil {
+		return false
+	}
+
+	destID, ok := room.Exits[dir]
+	if !ok || destID <= 0 {
+		return false
+	}
+
+	destRoom := e.rooms[destID]
+	if destRoom == nil {
+		return false
+	}
+
+	name := FormatMonsterName(def, e.monAdjs)
+
+	dirName := directionNames[dir]
+	if dirName == "" {
+		dirName = strings.ToLower(dir)
+	}
+
+	// Departure
+	moveText := def.TextOverrides["TEXM"]
+	if moveText != "" {
+		e.localRoomBroadcast(
+			inst.RoomNumber,
+			[]string{moveText + " " + dirName + "."},
+		)
+	} else {
+		article := "A"
+		if len(name) > 0 && strings.ContainsRune("aeiouAEIOU", rune(name[0])) {
+			article = "An"
+		}
+
+		if def.Unique {
+			e.localRoomBroadcast(
+				inst.RoomNumber,
+				[]string{fmt.Sprintf("%s wanders %s.", name, dirName)},
+			)
+		} else {
+			e.localRoomBroadcast(
+				inst.RoomNumber,
+				[]string{fmt.Sprintf("%s %s wanders %s.", article, name, dirName)},
+			)
+		}
+	}
+
+	e.monsterMgr.moveMonster(idx, destID)
+
+	// Arrival
+	entryText := def.TextOverrides["TEXE"]
+	if entryText != "" {
+		e.localRoomBroadcast(destID, []string{entryText})
+	} else {
+		article := "A"
+		if len(name) > 0 && strings.ContainsRune("aeiouAEIOU", rune(name[0])) {
+			article = "An"
+		}
+
+		if def.Unique {
+			e.localRoomBroadcast(
+				destID,
+				[]string{fmt.Sprintf("%s has arrived.", name)},
+			)
+		} else {
+			e.localRoomBroadcast(
+				destID,
+				[]string{fmt.Sprintf("%s %s has arrived.", article, name)},
+			)
+		}
+	}
+
+	return true
+}
+
+func (m *MonsterInstance) ApplyStatEffect(effectID int, source EffectSource, stat StatID, modifier int, duration time.Duration, ticks int) bool {
+
+	// Haste and Slow cancel each other.
+	switch stat {
+	case HasteBuff:
+		if m.HasStatEffect(SlowDebuff) {
+			m.RemoveStatEffect(SlowDebuff)
+			return false
+		}
+
+	case SlowDebuff:
+		if m.HasStatEffect(HasteBuff) {
+			m.RemoveStatEffect(HasteBuff)
+			return false
+		}
+	case SleepEffect:
+		m.Position = 2
+	}
+
+	expiresAt := time.Now().Add(duration)
+
+	for i := range m.ActiveStatEffects {
+		effect := &m.ActiveStatEffects[i]
+
+		if effect.EffectID == effectID && effect.Source == source {
+			effect.Stat = stat
+			effect.Modifier = modifier
+			effect.ExpiresAt = expiresAt
+			effect.Ticks = ticks
+			return true
+		}
+	}
+
+	m.ActiveStatEffects = append(m.ActiveStatEffects, StatEffect{
+		EffectID:  effectID,
+		Source:    source,
+		Stat:      stat,
+		Modifier:  modifier,
+		ExpiresAt: expiresAt,
+		Ticks:     ticks,
+	})
+
+	return true
+}
+
+func (m *MonsterInstance) RemoveStatEffectsBySource(source EffectSource) bool {
+	removed := false
+	active := m.ActiveStatEffects[:0]
+
+	for _, effect := range m.ActiveStatEffects {
+		if effect.Source == source {
+			removed = true
+			continue
+		}
+
+		active = append(active, effect)
+	}
+
+	m.ActiveStatEffects = active
+	return removed
+}
+
+func (m *MonsterInstance) RemoveStatEffect(stat StatID) bool {
+	removed := false
+	active := m.ActiveStatEffects[:0]
+
+	for _, effect := range m.ActiveStatEffects {
+		if effect.Stat == stat {
+			removed = true
+			continue
+		}
+
+		active = append(active, effect)
+	}
+
+	m.ActiveStatEffects = active
+	return removed
+}
+
+func (m *MonsterInstance) RemoveActiveStatEffect(effectID int, source EffectSource) bool {
+	for i, effect := range m.ActiveStatEffects {
+		if effect.EffectID == effectID && effect.Source == source {
+			m.ActiveStatEffects = append(
+				m.ActiveStatEffects[:i],
+				m.ActiveStatEffects[i+1:]...,
+			)
+			return true
+		}
+	}
+
+	return false
+}
+
+func (m *MonsterInstance) HasStatEffect(stat StatID) bool {
+	now := time.Now()
+
+	for _, effect := range m.ActiveStatEffects {
+		if effect.Stat != stat {
+			continue
+		}
+
+		if effect.Permanent || effect.ExpiresAt.After(now) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (m *MonsterInstance) RemoveExpiredStatEffects() []StatEffect {
+	now := time.Now()
+
+	if len(m.ActiveStatEffects) == 0 {
+		return nil
+	}
+
+	var expired []StatEffect
+	active := m.ActiveStatEffects[:0]
+
+	for _, effect := range m.ActiveStatEffects {
+		if effect.Permanent || effect.ExpiresAt.After(now) {
+			active = append(active, effect)
+			continue
+		}
+
+		// Periodic effect still has ticks remaining.
+		if effect.Ticks > 1 {
+			effect.Ticks--
+			effect.ExpiresAt = now.Add(5 * time.Second)
+
+			active = append(active, effect)
+			continue
+		}
+
+		// Final tick has expired.
+		expired = append(expired, effect)
+	}
+
+	m.ActiveStatEffects = active
+
+	return expired
 }

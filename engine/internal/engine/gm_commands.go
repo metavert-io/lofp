@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"math/rand"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/metavert-io/lofp/internal/gameworld"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -24,12 +26,16 @@ func (e *GameEngine) processGMCommand(ctx context.Context, player *Player, verb 
 		return e.gmAddItem(ctx, player, args)
 	case "@DELETE":
 		return e.gmDelete(ctx, player, args)
+	case "@DROPPABLES":
+		return e.gmDroppables(ctx, player, args)
 	case "@RDATA":
 		return e.gmRData(player, args)
 	case "@HEAL":
 		return e.gmHeal(ctx, player, args)
 	case "@KILL":
 		return e.gmKill(ctx, player, args)
+	case "@FORAGE":
+		return e.gmForage(ctx, player, args)
 	case "@EXP":
 		return e.gmExp(ctx, player, args)
 	case "@GM":
@@ -56,7 +62,7 @@ func (e *GameEngine) processGMCommand(ctx context.Context, player *Player, verb 
 		player.Hidden = true
 		e.SavePlayer(ctx, player)
 		return &CommandResult{Messages: []string{"You fade from sight."}}
-	case "@VIS":
+	case "@VIS", "@VISIBLE":
 		if !player.GMInvis {
 			return &CommandResult{Messages: []string{"You are already visible."}}
 		}
@@ -89,9 +95,11 @@ func (e *GameEngine) processGMCommand(ctx context.Context, player *Player, verb 
 	case "@SPAWN":
 		return e.gmSpawn(player, args)
 	case "@ACTIVATE":
-		return &CommandResult{Messages: []string{"Monster activated."}}
+		return e.gmActivate(player, args)
+	case "@FORAGEDEFS":
+		return e.gmForageDefs(player, args)
 	case "@SEDATE":
-		return &CommandResult{Messages: []string{"Monster sedated."}}
+		return e.gmSedate(player, args)
 	case "@ZAP":
 		return e.gmZap(player, args)
 	case "@MLIST":
@@ -169,7 +177,7 @@ func (e *GameEngine) processGMCommand(ctx context.Context, player *Player, verb 
 	case "@OLDCOMP":
 		return &CommandResult{Messages: []string{"Script compilation is not available in this version."}}
 	case "@EDITEM":
-		return &CommandResult{Messages: []string{"Item editor not yet implemented."}}
+		return e.doEditItem(ctx, player, args)
 	case "@EDN":
 		return &CommandResult{Messages: []string{"Item editor not yet implemented."}}
 	case "@GET":
@@ -190,8 +198,263 @@ func (e *GameEngine) processGMCommand(ctx context.Context, player *Player, verb 
 		return e.gmTitle(ctx, player, args, rawInput)
 	case "@VERB", "@VERBS":
 		return e.gmVerbs()
+	case "@LISTTRAITS":
+		return e.gmListTraits(args)
+	case "@EXAMINETRAIT":
+		return e.gmExamineTrait(args)
+	//case "@TRAITS":
+	//	return e.gmTraits(player, args)
+	case "@ADDTRAIT":
+		return e.gmAddTrait(ctx, player, args)
+	case "@REMOVETRAIT":
+		return e.gmRemoveTrait(ctx, player, args)
 	default:
 		return &CommandResult{Messages: []string{fmt.Sprintf("Unknown GM command: %s", strings.ToLower(verb))}}
+	}
+}
+
+func (e *GameEngine) gmFindTraitItem(
+	player *Player,
+	target string,
+) (*InventoryItem, *gameworld.RoomItem) {
+
+	target, skip := parseOrdinal(
+		strings.ToLower(strings.TrimSpace(target)),
+	)
+
+	matches := func(arch, adj1, adj2, adj3 int) bool {
+		def := e.items[arch]
+		if def == nil {
+			return false
+		}
+
+		name := e.getItemNounName(def)
+
+		if !matchesTarget(name, target, e.getAdjName(adj1)) &&
+			!matchesTarget(name, target, e.getAdjName(adj2)) &&
+			!matchesTarget(name, target, e.getAdjName(adj3)) {
+			return false
+		}
+
+		if skip > 0 {
+			skip--
+			return false
+		}
+
+		return true
+	}
+
+	// Room items first, just like EXAMINE.
+	if room := e.rooms[player.RoomNumber]; room != nil {
+		for i := range room.Items {
+			ri := &room.Items[i]
+
+			if ri.IsPut {
+				continue
+			}
+
+			if matches(ri.Archetype, ri.Adj1, ri.Adj2, ri.Adj3) {
+				return nil, ri
+			}
+		}
+	}
+
+	for i := range player.Inventory {
+		ii := &player.Inventory[i]
+
+		if matches(ii.Archetype, ii.Adj1, ii.Adj2, ii.Adj3) {
+			return ii, nil
+		}
+	}
+
+	for i := range player.Worn {
+		ii := &player.Worn[i]
+
+		if matches(ii.Archetype, ii.Adj1, ii.Adj2, ii.Adj3) {
+			return ii, nil
+		}
+	}
+
+	for _, ii := range []*InventoryItem{
+		player.Wielded,
+		player.Offhand,
+	} {
+		if ii != nil &&
+			matches(ii.Archetype, ii.Adj1, ii.Adj2, ii.Adj3) {
+			return ii, nil
+		}
+	}
+
+	return nil, nil
+}
+
+func (e *GameEngine) gmAddTrait(
+	ctx context.Context,
+	player *Player,
+	args []string,
+) *CommandResult {
+
+	if len(args) < 3 {
+		return &CommandResult{
+			Messages: []string{
+				"Usage: @addtrait <item> <trait> <minutes>",
+			},
+		}
+	}
+
+	minutes, err := strconv.Atoi(args[len(args)-1])
+	if err != nil || minutes < 0 {
+		return &CommandResult{
+			Messages: []string{"Invalid duration. Use 0 for permanent."},
+		}
+	}
+
+	trait := strings.ToUpper(args[len(args)-2])
+	if e.traits[trait] == nil {
+		return &CommandResult{
+			Messages: []string{"Unknown trait: " + trait},
+		}
+	}
+
+	target := strings.Join(args[:len(args)-2], " ")
+	ii, ri := e.gmFindTraitItem(player, target)
+
+	if ii == nil && ri == nil {
+		return &CommandResult{
+			Messages: []string{"You don't see that item here."},
+		}
+	}
+
+	duration := time.Duration(minutes) * time.Minute
+
+	var traits *[]string
+	var expirations *map[string]time.Time
+
+	if ii != nil {
+		traits = &ii.Traits
+		expirations = &ii.TraitExpirations
+	} else {
+		traits = &ri.Traits
+		expirations = &ri.TraitExpirations
+	}
+
+	for _, existing := range *traits {
+		if existing == trait {
+			return &CommandResult{
+				Messages: []string{"Item already has trait: " + trait},
+			}
+		}
+	}
+
+	e.addItemTrait(traits, expirations, trait, duration)
+
+	if ii != nil {
+		ii.Identified = true
+
+		adj := e.traitAdjective(trait)
+		if adj > 0 {
+			addItemAdjective(ii, adj)
+		}
+
+		e.SavePlayer(ctx, player)
+	} else {
+		ri.Identified = true
+
+		adj := e.traitAdjective(trait)
+		if adj > 0 {
+			if ri.Adj1 != adj && ri.Adj2 != adj && ri.Adj3 != adj {
+				if ri.Adj1 == 0 {
+					ri.Adj1 = adj
+				} else if ri.Adj2 == 0 {
+					ri.Adj2 = adj
+				} else if ri.Adj3 == 0 {
+					ri.Adj3 = adj
+				}
+			}
+		}
+	}
+
+	status := "permanent"
+	if minutes > 0 {
+		status = fmt.Sprintf("%d minutes", minutes)
+	}
+
+	return &CommandResult{
+		Messages: []string{
+			fmt.Sprintf("Added %s to %s (%s).", trait, target, status),
+		},
+	}
+}
+
+func (e *GameEngine) gmRemoveTrait(
+	ctx context.Context,
+	player *Player,
+	args []string,
+) *CommandResult {
+
+	if len(args) < 2 {
+		return &CommandResult{
+			Messages: []string{
+				"Usage: @removetrait <item> <trait>",
+			},
+		}
+	}
+
+	trait := strings.ToUpper(args[len(args)-1])
+	target := strings.Join(args[:len(args)-1], " ")
+
+	ii, ri := e.gmFindTraitItem(player, target)
+
+	if ii == nil && ri == nil {
+		return &CommandResult{
+			Messages: []string{"You don't see that item here."},
+		}
+	}
+
+	var traits *[]string
+	var expirations *map[string]time.Time
+	var adj1, adj2, adj3 *int
+
+	if ii != nil {
+		traits = &ii.Traits
+		expirations = &ii.TraitExpirations
+		adj1, adj2, adj3 = &ii.Adj1, &ii.Adj2, &ii.Adj3
+	} else {
+		traits = &ri.Traits
+		expirations = &ri.TraitExpirations
+		adj1, adj2, adj3 = &ri.Adj1, &ri.Adj2, &ri.Adj3
+	}
+
+	found := false
+
+	for _, existing := range *traits {
+		if existing == trait {
+			found = true
+			break
+		}
+	}
+
+	if !found {
+		return &CommandResult{
+			Messages: []string{"Item does not have instance trait: " + trait},
+		}
+	}
+
+	e.removeItemTrait(
+		traits,
+		expirations,
+		trait,
+		adj1, adj2, adj3,
+	)
+
+	if ii != nil {
+		e.SavePlayer(ctx, player)
+	}
+
+	return &CommandResult{
+		Messages: []string{
+			fmt.Sprintf("Removed %s from %s.", trait, target),
+		},
 	}
 }
 
@@ -263,7 +526,148 @@ func (e *GameEngine) gmHelp() *CommandResult {
 		"@entry <text>          - Set custom room entry message",
 		"@exit <text>           - Set custom room exit message",
 		"@verb                  - List ALL game verbs with parameters",
+		"@listtraits [power]              - List available traits",
+		"@examinetrait <traitname> - Examine trait definition",
+		"@traits <item>                  - View item traits",
+		"@addtrait <item> <trait> <mins>  - Add trait (0=permanent)",
+		"@removetrait <item> <trait>      - Remove item trait",
 	}}
+}
+
+func (e *GameEngine) gmExamineTrait(args []string) *CommandResult {
+	if len(args) != 1 {
+		return &CommandResult{
+			Messages: []string{"Usage: @examinetrait <traitname>"},
+		}
+	}
+
+	name := strings.ToUpper(args[0])
+	trait := e.traits[name]
+
+	if trait == nil {
+		return &CommandResult{
+			Messages: []string{"Unknown trait: " + name},
+		}
+	}
+
+	msgs := []string{
+		"TRAITDEF " + name,
+		fmt.Sprintf("    POWER %d", trait.Power),
+	}
+
+	var printBlock func(gameworld.ScriptBlock, int)
+
+	printBlock = func(block gameworld.ScriptBlock, depth int) {
+		indent := strings.Repeat("    ", depth)
+
+		msgs = append(msgs, indent+strings.TrimSpace(
+			block.Type+" "+strings.Join(block.Args, " "),
+		))
+
+		printStatements := func(
+			statements []gameworld.ScriptStatement,
+			actions []gameworld.ScriptAction,
+			children []gameworld.ScriptBlock,
+		) {
+			printAction := func(action gameworld.ScriptAction) {
+				msgs = append(msgs, indent+"    "+strings.TrimSpace(
+					action.Command+" "+strings.Join(action.Args, " "),
+				))
+			}
+
+			if len(statements) > 0 {
+				for _, stmt := range statements {
+					if stmt.Action != nil {
+						printAction(*stmt.Action)
+					} else if stmt.Block != nil {
+						printBlock(*stmt.Block, depth+1)
+					}
+				}
+			} else {
+				for _, action := range actions {
+					printAction(action)
+				}
+
+				for _, child := range children {
+					printBlock(child, depth+1)
+				}
+			}
+		}
+
+		printStatements(
+			block.Statements,
+			block.Actions,
+			block.Children,
+		)
+
+		if len(block.ElseStatements) > 0 ||
+			len(block.ElseActions) > 0 ||
+			len(block.ElseChildren) > 0 {
+
+			msgs = append(msgs, indent+"ELSE")
+
+			printStatements(
+				block.ElseStatements,
+				block.ElseActions,
+				block.ElseChildren,
+			)
+		}
+
+		if strings.HasPrefix(block.Type, "IF") {
+			msgs = append(msgs, indent+"ENDIF")
+		}
+	}
+
+	for _, block := range trait.Scripts {
+		printBlock(block, 1)
+	}
+
+	msgs = append(msgs, "ENDTRAIT")
+
+	return &CommandResult{Messages: msgs}
+}
+
+func (e *GameEngine) gmListTraits(args []string) *CommandResult {
+	minPower := 0
+
+	if len(args) > 0 {
+		var err error
+		minPower, err = strconv.Atoi(args[0])
+
+		if err != nil || minPower < 0 {
+			return &CommandResult{
+				Messages: []string{"Usage: @listtraits [minimum power]"},
+			}
+		}
+	}
+
+	var names []string
+
+	for name, trait := range e.traits {
+		if trait != nil && trait.Power >= minPower {
+			names = append(names, name)
+		}
+	}
+
+	sort.Strings(names)
+
+	msgs := []string{
+		fmt.Sprintf("=== Traits (POWER >= %d) ===", minPower),
+	}
+
+	for _, name := range names {
+		msgs = append(msgs, fmt.Sprintf(
+			"%-30s Power: %d",
+			name,
+			e.traits[name].Power,
+		))
+	}
+
+	msgs = append(msgs, fmt.Sprintf(
+		"Total traits: %d", len(names),
+	))
+
+	return &CommandResult{Messages: msgs}
 }
 
 func (e *GameEngine) gmGo(ctx context.Context, player *Player, args []string) *CommandResult {
@@ -279,6 +683,7 @@ func (e *GameEngine) gmGo(ctx context.Context, player *Player, args []string) *C
 		return &CommandResult{Messages: []string{fmt.Sprintf("Room %d does not exist.", num)}}
 	}
 	oldRoom := player.RoomNumber
+	player.ResetRoomVars()
 	player.RoomNumber = num
 	e.SavePlayer(ctx, player)
 	result := e.doLook(player)
@@ -320,6 +725,310 @@ func (e *GameEngine) gmAddItem(ctx context.Context, player *Player, args []strin
 	room.Items = append(room.Items, ri)
 	name := e.getItemNounName(itemDef)
 	return &CommandResult{Messages: []string{fmt.Sprintf("Added %s (archetype %d) to the room.", name, arch)}}
+}
+
+func (e *GameEngine) gmDroppables(ctx context.Context, player *Player, args []string) *CommandResult {
+	room := e.rooms[player.RoomNumber]
+	if room == nil {
+		return &CommandResult{
+			Messages: []string{"Room not found."},
+		}
+	}
+
+	// Monsters are assigned to rooms through the room's MONSTER_GROUP.
+	// MLIST.Room contains the monster group ID, not the actual room number.
+	groupID := room.MonsterGroup
+
+	if groupID == 0 {
+		return &CommandResult{
+			Messages: []string{
+				fmt.Sprintf(
+					"Room %d [%s] has no monster group.",
+					player.RoomNumber,
+					room.Name,
+				),
+			},
+		}
+	}
+
+	// Find every treasure level that can occur from monsters
+	// belonging to this room's monster group.
+	treasureLevels := make(map[int]bool)
+	var monsterLines []string
+
+	for _, ml := range e.monsterLists {
+		if ml.Room != groupID {
+			continue
+		}
+
+		def := e.monsters[ml.MonsterID]
+		if def == nil {
+			continue
+		}
+
+		// handleMonsterDeath only generates treasure when Treasure > 0
+		// and the monster does not discorporate.
+		if def.Treasure <= 0 || def.Discorporate {
+			continue
+		}
+
+		treasureLevels[def.Treasure] = true
+
+		monsterLines = append(
+			monsterLines,
+			fmt.Sprintf(
+				"  %s [%d] treasure=%d",
+				FormatMonsterName(def, e.monAdjs),
+				def.Number,
+				def.Treasure,
+			),
+		)
+	}
+
+	if len(treasureLevels) == 0 {
+		return &CommandResult{
+			Messages: []string{
+				fmt.Sprintf(
+					"No treasure-dropping monsters are configured for room %d [%s] (monster group %d).",
+					player.RoomNumber,
+					room.Name,
+					groupID,
+				),
+			},
+		}
+	}
+
+	// Sort treasure levels so output is consistent.
+	levels := make([]int, 0, len(treasureLevels))
+	for level := range treasureLevels {
+		levels = append(levels, level)
+	}
+	sort.Ints(levels)
+
+	sort.Strings(monsterLines)
+
+	var messages []string
+
+	messages = append(
+		messages,
+		fmt.Sprintf(
+			"=== Droppables: Room %d [%s] ===",
+			player.RoomNumber,
+			room.Name,
+		),
+		fmt.Sprintf("Monster Group: %d", groupID),
+		"Monsters:",
+	)
+
+	messages = append(messages, monsterLines...)
+
+	// ----------------------------------------------------
+	// COMBINED DROP POOL
+	//
+	// A room may contain monsters with several treasure levels.
+	// For @droppables, show the combined pool once using the
+	// highest treasure level available in the room.
+	// ----------------------------------------------------
+
+	minTreasure := levels[0]
+	maxTreasure := levels[len(levels)-1]
+
+	if minTreasure == maxTreasure {
+		messages = append(
+			messages,
+			"",
+			fmt.Sprintf("Treasure Level: %d", maxTreasure),
+		)
+	} else {
+		messages = append(
+			messages,
+			"",
+			fmt.Sprintf(
+				"Treasure Levels: %d-%d",
+				minTreasure,
+				maxTreasure,
+			),
+		)
+	}
+
+	// ----------------------------------------------------
+	// ARMOR
+	// ----------------------------------------------------
+
+	maxAC := maxTreasure
+	if maxAC > 50 {
+		maxAC = 50
+	}
+
+	var armorNums []int
+	var tooHighArmorNums []int
+
+	for num, def := range e.items {
+		if def == nil {
+			continue
+		}
+
+		if def.Type != "ARMOR" {
+			continue
+		}
+
+		if !def.Droppable {
+			continue
+		}
+
+		if def.Weight >= 1000 {
+			continue
+		}
+
+		// Parameter1 is armor value.
+		// Missing Parameter1 is 0 and is valid mundane armor.
+		if def.Parameter1 > maxAC {
+			tooHighArmorNums = append(tooHighArmorNums, num)
+			continue
+		}
+
+		armorNums = append(armorNums, num)
+	}
+
+	sort.Ints(armorNums)
+	sort.Ints(tooHighArmorNums)
+
+	messages = append(
+		messages,
+		"",
+		"Armor:",
+	)
+
+	if len(armorNums) == 0 {
+		messages = append(messages, "  None")
+	} else {
+		for _, num := range armorNums {
+			def := e.items[num]
+			name := e.getItemNounName(def)
+
+			messages = append(
+				messages,
+				fmt.Sprintf(
+					"  %4d  %-24s AC=%d",
+					num,
+					name,
+					def.Parameter1,
+				),
+			)
+		}
+	}
+
+	// ----------------------------------------------------
+	// ARMOR ABOVE THIS ROOM'S TREASURE LEVEL
+	// ----------------------------------------------------
+
+	messages = append(
+		messages,
+		"",
+		fmt.Sprintf(
+			"Droppable armor above Treasure %d:",
+			maxTreasure,
+		),
+	)
+
+	if len(tooHighArmorNums) == 0 {
+		messages = append(messages, "  None")
+	} else {
+		for _, num := range tooHighArmorNums {
+			def := e.items[num]
+			name := e.getItemNounName(def)
+
+			messages = append(
+				messages,
+				fmt.Sprintf(
+					"  %4d  %-24s AC=%d  [needs Treasure %d]",
+					num,
+					name,
+					def.Parameter1,
+					def.Parameter1,
+				),
+			)
+		}
+	}
+
+	// ----------------------------------------------------
+	// WEAPONS
+	// ----------------------------------------------------
+
+	maxDmg := maxTreasure / 2
+	if maxDmg < 3 {
+		maxDmg = 3
+	}
+	if maxDmg > 30 {
+		maxDmg = 30
+	}
+
+	var weaponNums []int
+
+	for num, def := range e.items {
+		if def == nil {
+			continue
+		}
+
+		if !isWeapon(def.Type) {
+			continue
+		}
+
+		if !def.Droppable {
+			continue
+		}
+
+		if def.Parameter1 <= 0 || def.Parameter1 > maxDmg {
+			continue
+		}
+
+		if def.Weight >= 1000 {
+			continue
+		}
+
+		weaponNums = append(weaponNums, num)
+	}
+
+	sort.Ints(weaponNums)
+
+	messages = append(
+		messages,
+		"",
+		"Weapons:",
+	)
+
+	if len(weaponNums) == 0 {
+		messages = append(messages, "  None")
+	} else {
+		for _, num := range weaponNums {
+			def := e.items[num]
+			name := e.getItemNounName(def)
+
+			messages = append(
+				messages,
+				fmt.Sprintf(
+					"  %4d  %-24s Damage=%d",
+					num,
+					name,
+					def.Parameter1,
+				),
+			)
+		}
+	}
+
+	messages = append(
+		messages,
+		"",
+		fmt.Sprintf(
+			"Eligible: %d armor, %d weapons",
+			len(armorNums),
+			len(weaponNums),
+		),
+	)
+
+	return &CommandResult{
+		Messages: messages,
+	}
 }
 
 func (e *GameEngine) gmDelete(ctx context.Context, player *Player, args []string) *CommandResult {
@@ -424,6 +1133,82 @@ func (e *GameEngine) gmKill(ctx context.Context, player *Player, args []string) 
 	return &CommandResult{Messages: []string{fmt.Sprintf("%s has been slain.", target.FullName())}}
 }
 
+func (e *GameEngine) gmForage(ctx context.Context, player *Player, args []string) *CommandResult {
+	room := e.rooms[player.RoomNumber]
+	if room == nil {
+		return &CommandResult{
+			Messages: []string{"Room not found."},
+		}
+	}
+
+	terrain := strings.ToUpper(room.Terrain)
+
+	seasonal := e.seasonalForageDefs[e.currentSeason]
+
+	var messages []string
+
+	messages = append(messages,
+		fmt.Sprintf(
+			"Forage: room %d | terrain=%s | season=%s",
+			room.Number,
+			terrain,
+			SeasonName(),
+		),
+	)
+
+	messages = append(messages,
+		fmt.Sprintf(
+			"Base=%d | Seasonal=%d | Active=%d",
+			len(e.baseForageDefs),
+			len(seasonal),
+			len(e.forageDefs),
+		),
+	)
+
+	count := 0
+
+	for _, def := range e.forageDefs {
+		if strings.ToUpper(def.Terrain) != terrain {
+			continue
+		}
+
+		count++
+
+		source := "BASE"
+
+		for _, sdef := range seasonal {
+			if sdef == def {
+				source = "SEASONAL"
+				break
+			}
+		}
+		name := e.forageDisplayName(def)
+
+		messages = append(messages,
+			fmt.Sprintf(
+				"%s %s [item=%d adj=%d ratio=%d val2=%d val5=%d]",
+				source,
+				name,
+				def.ItemNum,
+				def.AdjNum,
+				def.Ratio,
+				def.Val2,
+				def.Val5,
+			),
+		)
+
+	}
+
+	if count == 0 {
+		messages = append(messages, "Nothing is forageable here.")
+	} else {
+		messages = append(messages,
+			fmt.Sprintf("%d forage definitions for this terrain.", count),
+		)
+	}
+
+	return &CommandResult{Messages: messages}
+}
 func (e *GameEngine) gmExp(ctx context.Context, player *Player, args []string) *CommandResult {
 	if len(args) < 2 {
 		return &CommandResult{Messages: []string{"Usage: @exp <name> <points>"}}
@@ -562,7 +1347,7 @@ func (e *GameEngine) gmGenMon(player *Player, args []string) *CommandResult {
 		return &CommandResult{Messages: []string{fmt.Sprintf("Monster %d does not exist.", num)}}
 	}
 	name := FormatMonsterName(mon, e.monAdjs)
-	e.monsterMgr.SpawnOne(num, player.RoomNumber, mon.Body)
+	e.monsterMgr.SpawnOne(num, player.RoomNumber, mon.Body, mon.Mana)
 	e.monsterMgr.SetSedated(e.monsterMgr.lastSpawnedID(), true)
 	e.Events.Publish("monster", fmt.Sprintf("GM %s generated %s (sedated) in room %d", player.FirstName, name, player.RoomNumber))
 	return &CommandResult{Messages: []string{fmt.Sprintf("Generated %s (sedated) in room %d.", name, player.RoomNumber)}}
@@ -581,7 +1366,7 @@ func (e *GameEngine) gmSpawn(player *Player, args []string) *CommandResult {
 		return &CommandResult{Messages: []string{fmt.Sprintf("Monster %d does not exist.", num)}}
 	}
 	name := FormatMonsterName(mon, e.monAdjs)
-	e.monsterMgr.SpawnOne(num, player.RoomNumber, mon.Body)
+	e.monsterMgr.SpawnOne(num, player.RoomNumber, mon.Body, mon.Mana)
 	e.Events.Publish("monster", fmt.Sprintf("GM %s spawned %s (active) in room %d", player.FirstName, name, player.RoomNumber))
 	// Broadcast the monster's arrival to the room
 	genText := mon.TextOverrides["TEXG"]
@@ -1032,16 +1817,49 @@ func (e *GameEngine) gmMList() *CommandResult {
 		msgs = append(msgs, fmt.Sprintf("  Monster lists loaded: %d entries", len(e.monsterLists)))
 		if len(e.monsterLists) > 0 {
 			for i, ml := range e.monsterLists {
-				if i >= 10 { break }
+				if i >= 10 {
+					break
+				}
 				def := e.monsters[ml.MonsterID]
 				defName := "???"
-				if def != nil { defName = def.Name }
+				if def != nil {
+					defName = def.Name
+				}
 				msgs = append(msgs, fmt.Sprintf("  MLIST: room %d, monster %d (%s), prob %d%%, max %d", ml.Room, ml.MonsterID, defName, ml.Probability, ml.MaxCount))
 			}
 		}
 	}
 
 	return &CommandResult{Messages: msgs}
+}
+
+func (e *GameEngine) forageDisplayName(def gameworld.ForageDef) string {
+	itemName := fmt.Sprintf("item#%d", def.ItemNum)
+
+	var nounID int
+	foundItem := false
+
+	for _, item := range e.items {
+		if item.Number == def.ItemNum {
+			nounID = item.NameID
+			foundItem = true
+			break
+		}
+	}
+
+	if foundItem {
+		if noun, ok := e.nouns[nounID]; ok {
+			itemName = noun
+		}
+	}
+
+	if def.AdjNum >= 0 {
+		if adj, ok := e.adjectives[def.AdjNum]; ok {
+			itemName = adj + " " + itemName
+		}
+	}
+
+	return itemName
 }
 
 func (e *GameEngine) gmFind(args []string) *CommandResult {
@@ -1355,6 +2173,7 @@ func (e *GameEngine) gmGoPlr(ctx context.Context, player *Player, args []string)
 		return &CommandResult{Messages: []string{err.Error()}}
 	}
 	oldRoom := player.RoomNumber
+	player.ResetRoomVars()
 	player.RoomNumber = target.RoomNumber
 	e.SavePlayer(ctx, player)
 	result := e.doLook(player)
@@ -1380,6 +2199,7 @@ func (e *GameEngine) gmAnswer(ctx context.Context, player *Player) *CommandResul
 		return &CommandResult{Messages: []string{"No pending assist requests."}}
 	}
 	oldRoom := player.RoomNumber
+	player.ResetRoomVars()
 	player.RoomNumber = e.lastAssistRoom
 	e.SavePlayer(ctx, player)
 	result := e.doLook(player)
@@ -1537,13 +2357,54 @@ func (e *GameEngine) gmEds(ctx context.Context, args []string) *CommandResult {
 
 func (e *GameEngine) gmGrantSp(ctx context.Context, args []string) *CommandResult {
 	if len(args) < 2 {
-		return &CommandResult{Messages: []string{"Usage: @grantsp <name> <spell>"}}
+		return &CommandResult{
+			Messages: []string{"Usage: @grantsp <name> <spell>"},
+		}
 	}
+
 	target, err := e.resolvePlayerArg(ctx, args)
 	if err != nil {
-		return &CommandResult{Messages: []string{err.Error()}}
+		return &CommandResult{
+			Messages: []string{err.Error()},
+		}
 	}
-	return &CommandResult{Messages: []string{fmt.Sprintf("Granted spell %s to %s.", args[1], target.FullName())}}
+
+	spellID, err := strconv.Atoi(args[1])
+	if err != nil {
+		return &CommandResult{
+			Messages: []string{"Spell must be a spell number."},
+		}
+	}
+
+	spell := FindSpellByID(spellID)
+	if spell == nil {
+		return &CommandResult{
+			Messages: []string{
+				fmt.Sprintf("Spell %d does not exist.", spellID),
+			},
+		}
+	}
+
+	if target.KnownSpells == nil {
+		target.KnownSpells = make(map[int]bool)
+	}
+
+	target.KnownSpells[spellID] = true
+
+	if e.db != nil {
+		e.SavePlayer(ctx, target)
+	}
+
+	return &CommandResult{
+		Messages: []string{
+			fmt.Sprintf(
+				"Granted %s (%d) to %s.",
+				spell.Name,
+				spell.ID,
+				target.FullName(),
+			),
+		},
+	}
 }
 
 func (e *GameEngine) gmPsi(ctx context.Context, args []string) *CommandResult {
@@ -1575,6 +2436,140 @@ func (e *GameEngine) gmExclude(args []string, rawInput string) *CommandResult {
 	}
 	text := extractRawArgs(rawInput, 2)
 	return &CommandResult{Messages: []string{fmt.Sprintf("[Room echo, excluding %s] %s", args[0], text)}}
+}
+
+func (e *GameEngine) doEditItem(ctx context.Context, player *Player, args []string) *CommandResult {
+
+	if len(args) == 0 {
+		return &CommandResult{
+			Messages: []string{
+				"Usage: @EDITEM <item> [ADJ1|ADJ2|ADJ3|VAL1|VAL2|VAL3|VAL4|VAL5 <value>]",
+			},
+		}
+	}
+
+	// --------------------------------------------------------
+	// EDIT VALUE
+	// --------------------------------------------------------
+
+	editField := ""
+	editValue := 0
+	targetArgs := args
+
+	if len(args) >= 3 {
+		field := strings.ToUpper(args[len(args)-2])
+
+		switch field {
+		case "ADJ1", "ADJ2", "ADJ3",
+			"VAL1", "VAL2", "VAL3", "VAL4", "VAL5":
+
+			value, err := strconv.Atoi(args[len(args)-1])
+			if err != nil {
+				return &CommandResult{
+					Messages: []string{"Value must be a number."},
+				}
+			}
+
+			editField = field
+			editValue = value
+			targetArgs = args[:len(args)-2]
+		}
+	}
+
+	target := strings.ToLower(strings.Join(targetArgs, " "))
+
+	// --------------------------------------------------------
+	// FIND INVENTORY ITEM
+	// --------------------------------------------------------
+
+	for i := range player.Inventory {
+		ii := &player.Inventory[i]
+
+		def := e.items[ii.Archetype]
+		if def == nil {
+			continue
+		}
+
+		name := strings.ToLower(e.getItemNounName(def))
+
+		if !strings.HasPrefix(name, target) &&
+			!strings.Contains(name, target) {
+			continue
+		}
+
+		// ----------------------------------------------------
+		// EDIT
+		// ----------------------------------------------------
+
+		if editField != "" {
+			switch editField {
+			case "ADJ1":
+				ii.Adj1 = editValue
+			case "ADJ2":
+				ii.Adj2 = editValue
+			case "ADJ3":
+				ii.Adj3 = editValue
+			case "VAL1":
+				ii.Val1 = editValue
+			case "VAL2":
+				ii.Val2 = editValue
+			case "VAL3":
+				ii.Val3 = editValue
+			case "VAL4":
+				ii.Val4 = editValue
+			case "VAL5":
+				ii.Val5 = editValue
+			}
+
+			e.SavePlayer(ctx, player)
+		}
+
+		// ----------------------------------------------------
+		// DISPLAY
+		// ----------------------------------------------------
+
+		displayName := e.formatItemName(
+			def,
+			ii.Adj1,
+			ii.Adj2,
+			ii.Adj3,
+		)
+
+		msgs := []string{
+			fmt.Sprintf("=== %s ===", displayName),
+			fmt.Sprintf("Archetype: %d", ii.Archetype),
+			fmt.Sprintf(
+				"Adj1: %d  Adj2: %d  Adj3: %d",
+				ii.Adj1,
+				ii.Adj2,
+				ii.Adj3,
+			),
+			fmt.Sprintf(
+				"Val1: %d  Val2: %d  Val3: %d  Val4: %d  Val5: %d",
+				ii.Val1,
+				ii.Val2,
+				ii.Val3,
+				ii.Val4,
+				ii.Val5,
+			),
+		}
+
+		if editField != "" {
+			msgs = append(
+				msgs,
+				fmt.Sprintf("%s set to %d.", editField, editValue),
+			)
+		}
+
+		return &CommandResult{
+			Messages:    msgs,
+			PlayerState: player,
+		}
+	}
+
+	return &CommandResult{
+		Messages: []string{"You don't have that item."},
+	}
 }
 
 func (e *GameEngine) gmGet(ctx context.Context, player *Player, args []string) *CommandResult {
@@ -1709,4 +2704,126 @@ func resolveGMVerb(input string) string {
 		return match
 	}
 	return input
+}
+func (e *GameEngine) gmSedate(player *Player, args []string) *CommandResult {
+	if len(args) == 0 {
+		return &CommandResult{Messages: []string{"Sedate which monster?"}}
+	}
+
+	target := strings.ToLower(strings.Join(args, " "))
+
+	e.monsterMgr.mu.Lock()
+	defer e.monsterMgr.mu.Unlock()
+
+	for i := range e.monsterMgr.instances {
+		inst := &e.monsterMgr.instances[i]
+
+		if !inst.Alive || inst.RoomNumber != player.RoomNumber {
+			continue
+		}
+
+		def := e.monsters[inst.DefNumber]
+		if def == nil {
+			continue
+		}
+
+		name := FormatMonsterName(def, e.monAdjs)
+
+		if strings.Contains(strings.ToLower(name), target) {
+			inst.Sedated = true
+
+			return &CommandResult{
+				Messages: []string{
+					fmt.Sprintf("%s sedated.", name),
+				},
+			}
+		}
+	}
+
+	return &CommandResult{Messages: []string{"Monster not found."}}
+}
+
+func (e *GameEngine) gmForageDefs(player *Player, args []string) *CommandResult {
+	var msgs []string
+
+	msgs = append(msgs,
+		fmt.Sprintf("Base forage defs: %d", len(e.baseForageDefs)),
+		fmt.Sprintf("Active forage defs: %d", len(e.forageDefs)),
+		fmt.Sprintf("Current season: %s", e.currentSeason),
+		"",
+	)
+
+	// Group active definitions by terrain.
+	byTerrain := make(map[string][]gameworld.ForageDef)
+	var terrains []string
+
+	for _, fd := range e.forageDefs {
+		if _, exists := byTerrain[fd.Terrain]; !exists {
+			terrains = append(terrains, fd.Terrain)
+		}
+		byTerrain[fd.Terrain] = append(byTerrain[fd.Terrain], fd)
+	}
+
+	sort.Strings(terrains)
+
+	for _, terrain := range terrains {
+		defs := byTerrain[terrain]
+
+		msgs = append(msgs,
+			fmt.Sprintf("=== %s (%d) ===", terrain, len(defs)),
+		)
+
+		for _, fd := range defs {
+			msgs = append(msgs, fmt.Sprintf(
+				"item=%d adj=%d ratio=%d val2=%d val5=%d",
+				fd.ItemNum,
+				fd.AdjNum,
+				fd.Ratio,
+				fd.Val2,
+				fd.Val5,
+			))
+		}
+
+		msgs = append(msgs, "")
+	}
+
+	return &CommandResult{Messages: msgs}
+}
+
+func (e *GameEngine) gmActivate(player *Player, args []string) *CommandResult {
+	if len(args) == 0 {
+		return &CommandResult{Messages: []string{"Activate which monster?"}}
+	}
+
+	target := strings.ToLower(strings.Join(args, " "))
+
+	e.monsterMgr.mu.Lock()
+	defer e.monsterMgr.mu.Unlock()
+
+	for i := range e.monsterMgr.instances {
+		inst := &e.monsterMgr.instances[i]
+
+		if !inst.Alive || inst.RoomNumber != player.RoomNumber {
+			continue
+		}
+
+		def := e.monsters[inst.DefNumber]
+		if def == nil {
+			continue
+		}
+
+		name := FormatMonsterName(def, e.monAdjs)
+
+		if strings.Contains(strings.ToLower(name), target) {
+			inst.Sedated = false
+
+			return &CommandResult{
+				Messages: []string{
+					fmt.Sprintf("%s activated.", name),
+				},
+			}
+		}
+	}
+
+	return &CommandResult{Messages: []string{"Monster not found."}}
 }
