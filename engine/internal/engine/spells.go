@@ -181,6 +181,7 @@ func init() {
 		{ID: 532, Name: "Ride the Lightning", School: "Druidic", Level: 34, ManaCost: 40, CastTime: 4, Effect: "buff", Duration: 45 * time.Minute, StatusType: RideTheLightning, StatusMsg: "A faint aura of crackling electrical energy surrounds {target}."},
 		{ID: 533, Name: "Commune with Nature", School: "Druidic", Level: 27, ManaCost: 30, CastTime: 5, Effect: "utility"},
 		{ID: 534, Name: "Claws of the Elder Wolf", School: "Druidic", Level: 21, ManaCost: 25, CastTime: 3, Effect: "buff", DefBonus: 8, Duration: 90 * time.Minute, MaxDuration: 21 * time.Hour, Family: "clawgrowth", StatusType: ElderWolfEffect, StatusMsg: "The claws of the elder wolf manifest upon {target}, shimmering with magical energy."},
+		{ID: 535, Name: "Form Lock", School: "Druidic", Level: 18, ManaCost: 20, CastTime: 3, Effect: "debuff", DefBonus: 1, Duration: 2 * time.Minute, StatusType: FormLockEffect, StatusMsg: "{target} [feel,feels] magically bound to their current form."},
 	}
 
 	spellRegistry = append(spellRegistry, conj...)

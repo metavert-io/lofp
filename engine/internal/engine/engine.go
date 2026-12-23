@@ -2211,6 +2211,14 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 			}
 		}
 
+		if _, ok := player.HasStatEffect(FormLockEffect); ok {
+			return &CommandResult{
+				Messages: []string{
+					"You are magically bound to your current form.",
+				},
+			}
+		}
+
 		rtSec := e.SetRoundTime(player, 7)
 
 		// Transforming breaks any physical/magical restraint.
