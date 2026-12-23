@@ -69,6 +69,32 @@ func getXPPerBP(level int) int {
 	return 170000 + (level-135)*1600
 }
 
+func getXPInCurrentBP(experience int) int {
+	xpRemaining := experience
+	bp := 30
+	lvl := 1
+
+	for lvl <= 200 {
+		rate := getXPPerBP(lvl)
+		if rate <= 0 {
+			return 0
+		}
+
+		targetBP := buildPointsForLevel(lvl + 1)
+		xpForNextLevel := (targetBP - bp) * rate
+
+		if xpRemaining < xpForNextLevel {
+			return xpRemaining % rate
+		}
+
+		xpRemaining -= xpForNextLevel
+		bp = targetBP
+		lvl++
+	}
+
+	return 0
+}
+
 // buildPointsForLevel returns total build points at a given level.
 func buildPointsForLevel(level int) int {
 	return 20 + 10*level
@@ -344,17 +370,17 @@ var weatherAttackMod = map[int]int{
 
 func (e *GameEngine) weatherMod(roomNum int) int {
 	room := e.rooms[roomNum]
+
 	if room == nil || !isOutdoorTerrain(room.Terrain) {
 		return 0
 	}
-	region := room.Region
-	wea, ok := e.RegionWeather[region]
-	if !ok {
-		return 0
-	}
+
+	wea := e.getWeatherState(room.Region)
+
 	if mod, ok := weatherAttackMod[wea]; ok {
 		return mod
 	}
+
 	return 0
 }
 
@@ -521,7 +547,8 @@ func playerAttackRating(player *Player, weaponDef *gameworld.ItemDef, offhand bo
 }
 
 func playerAttackSkillLevel(player *Player, weaponDef *gameworld.ItemDef, offhand bool) int {
-	clawGrowth := player.EffectiveStat(ClawGrowth)
+
+	clawGrowth := max(player.EffectiveStat(ClawGrowth), player.EffectiveStat(ElderWolfEffect))
 
 	bonus := 0
 
@@ -640,7 +667,10 @@ func (e *GameEngine) playerArmorPercent(player *Player) int {
 
 func playerDamage(player *Player, weaponDef *gameworld.ItemDef) int {
 
-	clawGrowth := player.EffectiveStat(ClawGrowth)
+	clawGrowth := max(
+		player.EffectiveStat(ClawGrowth),
+		player.EffectiveStat(ElderWolfEffect),
+	)
 
 	if weaponDef == nil {
 		if player.WolfForm || clawGrowth > 0 {
@@ -992,7 +1022,10 @@ func weaponImmunityType(weaponDef *gameworld.ItemDef) int {
 }
 
 func (e *GameEngine) weaponDisplayName(player *Player, weaponDef *gameworld.ItemDef, weapon *InventoryItem) string {
-	clawGrowth := player.EffectiveStat(ClawGrowth)
+	clawGrowth := max(
+		player.EffectiveStat(ClawGrowth),
+		player.EffectiveStat(ElderWolfEffect),
+	)
 
 	if weaponDef == nil {
 		if player.WolfForm || clawGrowth > 0 {
@@ -1654,7 +1687,10 @@ func (e *GameEngine) resolvePlayerWeaponAttack(player *Player, inst *MonsterInst
 	var thirdVerb string
 	var dmgNoun string
 
-	clawGrowth := player.EffectiveStat(ClawGrowth)
+	clawGrowth := max(
+		player.EffectiveStat(ClawGrowth),
+		player.EffectiveStat(ElderWolfEffect),
+	)
 
 	if weaponDef == nil &&
 		(player.WolfForm || clawGrowth > 0) {
@@ -2055,6 +2091,10 @@ func (e *GameEngine) resolvePlayerWeaponAttack(player *Player, inst *MonsterInst
 		damageResult := e.damageMonster(player, inst.ID, dmg, stunned, knockedDown)
 		killed := damageResult.Killed
 
+		if damageResult.KnockedDown {
+			msgs = append(msgs, fmt.Sprintf("%s is knocked to the ground!", name))
+		}
+
 		if damageResult.BrokeCharm {
 			msgs = append(
 				msgs,
@@ -2313,40 +2353,109 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 	// Monster is restrained (webbed, trapped, etc.) — check escape.
 	// ------------------------------------------------------------
 
-	if inst.HasStatEffect(RestrainedEffect) {
+	playerEngaged := player.Joined &&
+		player.CombatTarget != nil &&
+		player.CombatTarget.IsMonster &&
+		player.CombatTarget.MonsterID == inst.ID
+
+	if inst.HasStatEffect(RestrainedEffect) && (!playerEngaged || inst.Position == 2) {
 		name := FormatMonsterName(def, e.monAdjs)
 		article := articleFor(name, def.Unique)
 
+		escapeMsg := "tears free of its restraints!"
+		struggleMsg := "struggles against its restraints."
+
+		for _, effect := range inst.ActiveStatEffects {
+			if effect.Stat != RestrainedEffect {
+				continue
+			}
+
+			switch effect.EffectID {
+			case 127: // Web
+				escapeMsg = "tears free of the thick web!"
+				struggleMsg = "struggles against the thick web."
+
+			case 500: // Plant Snare
+				escapeMsg = "tears free of the entangling vines!"
+				struggleMsg = "struggles against the entangling vines."
+
+			case 522: // Insect Swarm
+				escapeMsg = "breaks free of the swarm of insects!"
+				struggleMsg = "flails wildly at the swarm of insects."
+			}
+
+			break
+		}
+
 		// Small chance based on the monster's physical toughness.
 		chance := (def.Body + def.ExtraBody) / 10
-
-		if chance < 5 {
-			chance = 5
-		}
-		if chance > 25 {
-			chance = 25
-		}
+		chance = max(5, min(25, chance))
 
 		if rand.Intn(100) < chance {
 			inst.Restrained = false
 			inst.RemoveStatEffect(RestrainedEffect)
 
 			return nil, []string{
-				fmt.Sprintf(
-					"%s%s tears free of the thick web!",
-					capArticle(article),
-					name,
-				),
+				fmt.Sprintf("%s%s %s", capArticle(article), name, escapeMsg),
 			}
 		}
 
 		return nil, []string{
-			fmt.Sprintf(
-				"%s%s struggles against the thick web.",
-				capArticle(article),
-				name,
-			),
+			fmt.Sprintf("%s%s %s", capArticle(article), name, struggleMsg),
 		}
+	}
+
+	// Prone monsters cannot physically attack.
+	if inst.Position == 2 {
+		return nil, nil
+	}
+
+	// ------------------------------------------------------------
+	// WALL OF THORNS
+	// ------------------------------------------------------------
+
+	if wall, ok := e.getRoomEffect(inst.RoomNumber, 516); ok {
+
+		if !inst.HasStatEffect(RepelPlantsEffect) &&
+			!inst.HasStatEffect(RepelPlantsAndWebsEffect) {
+
+			if playerEngaged {
+
+				// Already engaged when the wall appeared.
+				remaining := time.Until(wall.ExpiresAt)
+
+				if remaining > 0 {
+					inst.ApplyStatEffect(
+						516,
+						EffectSourceSpell,
+						RepelPlantsEffect,
+						1,
+						remaining,
+						0,
+					)
+				}
+
+			} else {
+
+				crossed, msgs := e.monsterCrossThorns(inst, def, wall)
+
+				roomMsgs = append(roomMsgs, msgs...)
+
+				if !crossed {
+					return playerMsgs, roomMsgs
+				}
+			}
+		}
+	}
+
+	// Establish engagement.
+	if !player.Joined || player.CombatTarget == nil {
+		player.CombatTarget = &CombatTarget{
+			IsMonster: true,
+			MonsterID: inst.ID,
+		}
+
+		player.Joined = true
 	}
 
 	// ------------------------------------------------------------
@@ -2516,6 +2625,23 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 
 			damageType := strings.ToUpper(specType)
 
+			originalDamage := specDmg
+			specDmg = absorbDamage(player, specDmg, damageType)
+
+			if originalDamage > 0 && specDmg == 0 {
+				playerMsgs = append(
+					playerMsgs,
+					fmt.Sprintf(
+						"You absorb the attack's energy! [%d Energy Absorbed]",
+						originalDamage,
+					),
+				)
+
+				roomMsgs = append(roomMsgs, specText)
+
+				return playerMsgs, roomMsgs
+			}
+
 			// Endurance:
 			// 1% elemental damage reduction per rank (max 50%).
 			enduranceSkill := player.Skills[11]
@@ -2618,7 +2744,7 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 						UnconsciousEffect,
 						0,
 						12*time.Second,
-						0,
+						0, 0,
 					)
 				}
 			}
@@ -2892,7 +3018,7 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 					UnconsciousEffect,
 					0,
 					12*time.Second,
-					0,
+					0, 0,
 				)
 			}
 		}
@@ -2923,7 +3049,9 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 				StatBodyPoint,
 				-def.PoisonLevel,
 				time.Duration(def.PoisonLevel)*time.Minute,
-				0)
+				0,
+				0,
+			)
 
 			playerMsgs = append(
 				playerMsgs,
@@ -2942,6 +3070,7 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 				StatFatigue,
 				-def.DiseaseLevel,
 				time.Duration(def.DiseaseLevel)*time.Minute,
+				0,
 				0,
 			)
 
@@ -3069,6 +3198,7 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 					-20,
 					10*time.Second,
 					0,
+					0,
 				)
 
 				playerMsgs = append(playerMsgs, " You are stunned!")
@@ -3144,21 +3274,14 @@ func (e *GameEngine) handlePlayerDeath(player *Player, killerName string) []stri
 	// Death occurs at -10 BP.
 	player.BodyPoints = -10
 
-	// XP penalty: lose up to 90% of XP towards current build point.
-	rate := getXPPerBP(player.Level)
-	if rate > 0 {
-		xpInCurrentBP := player.Experience % rate
-		penalty := xpInCurrentBP * 90 / 100
+	// XP penalty: lose 60% of progress toward the next BP.
+	// Never lose previously earned build points.
+	xpInCurrentBP := getXPInCurrentBP(player.Experience)
+	penalty := xpInCurrentBP * 60 / 100
 
-		player.Experience -= penalty
+	player.Experience -= penalty
 
-		if player.Experience < 0 {
-			player.Experience = 0
-		}
-
-		recalcBuildPoints(player)
-	}
-
+	recalcBuildPoints(player)
 	e.Events.Publish(
 		"combat",
 		fmt.Sprintf(
@@ -3284,7 +3407,7 @@ func (e *GameEngine) damageMonster(player *Player, monsterID int, dmg int, stunn
 			creditedDamage = inst.CurrentHP
 		}
 
-		if creditedDamage > 0 {
+		if player != nil && creditedDamage > 0 {
 			inst.DamageByPlayer[player.ID] += creditedDamage
 		}
 
@@ -3395,6 +3518,34 @@ func (e *GameEngine) applyMonsterStatEffect(monsterID int, effectID int, source 
 	return false
 }
 
+func (e *GameEngine) removeMonsterStatEffect(monsterID int, stat StatID) bool {
+
+	e.monsterMgr.mu.Lock()
+	defer e.monsterMgr.mu.Unlock()
+
+	for i := range e.monsterMgr.instances {
+		inst := &e.monsterMgr.instances[i]
+
+		if inst.ID != monsterID || !inst.Alive {
+			continue
+		}
+
+		if !inst.HasStatEffect(stat) {
+			return false
+		}
+
+		inst.RemoveStatEffect(stat)
+
+		if stat == StunnedEffect {
+			inst.Stunned = false
+		}
+
+		return true
+	}
+
+	return false
+}
+
 // ---- Monster Death ----
 
 func (e *GameEngine) handleMonsterDeath(killer *Player, inst *MonsterInstance, def *gameworld.MonsterDef) {
@@ -3463,7 +3614,7 @@ func (e *GameEngine) handleMonsterDeath(killer *Player, inst *MonsterInstance, d
 
 	// Fallback for anything that somehow killed the monster without
 	// contribution data.
-	if totalDamage <= 0 {
+	if totalDamage <= 0 && killer != nil {
 		inst.DamageByPlayer = make(map[bson.ObjectID]int)
 		inst.DamageByPlayer[killer.ID] = 1
 		totalDamage = 1
@@ -3608,7 +3759,8 @@ func (e *GameEngine) handleMonsterDeath(killer *Player, inst *MonsterInstance, d
 	// Loot is based on where the monster died.
 	// ------------------------------------------------------------
 
-	roomNumber := killer.RoomNumber
+	//roomNumber := killer.RoomNumber
+	roomNumber := inst.RoomNumber
 
 	// ------------------------------------------------------------
 	// Drop monster's weapon.
@@ -3669,7 +3821,7 @@ func (e *GameEngine) handleMonsterDeath(killer *Player, inst *MonsterInstance, d
 	// Generated treasure.
 	// ------------------------------------------------------------
 
-	if killer.GMTrace && e.sendToPlayer != nil {
+	if killer != nil && killer.GMTrace && e.sendToPlayer != nil {
 		dropChance := 10 + def.Treasure/2
 		if dropChance > 60 {
 			dropChance = 60
@@ -4185,32 +4337,8 @@ func (e *GameEngine) monsterCombatTick(inst *MonsterInstance, def *gameworld.Mon
 			target,
 			targetDef,
 		)
-
-		if inst.Alive && inst.CurrentHP > 0 && inst.CommanderID == "" {
-			hpPct := inst.CurrentHP * 100 / max(
-				1,
-				def.Body+def.ExtraBody,
-			)
-
-			shouldFlee := false
-
-			switch {
-			case def.Strategy >= 501:
-				// Fight to death.
-
-			case def.Strategy >= 301 && def.Strategy < 500:
-				shouldFlee = hpPct < 30
-
-			case def.Strategy >= 201 && def.Strategy < 300:
-				shouldFlee = hpPct < 50
-
-			case def.Strategy >= 1 && def.Strategy < 200:
-				shouldFlee = hpPct < 60
-			}
-
-			if shouldFlee {
-				e.monsterFlee(inst, def)
-			}
+		if monsterShouldFlee(inst, def) {
+			e.monsterFlee(inst, def)
 		}
 
 		return
@@ -4259,8 +4387,12 @@ func (e *GameEngine) monsterCombatTick(inst *MonsterInstance, def *gameworld.Mon
 	}
 
 	// Player has no current engagement.
-	// A restrained monster cannot close with them.
-	if !inst.HasStatEffect(RestrainedEffect) &&
+	// Restrained monsters and monsters outside a wall
+	// of thorns cannot automatically close with them.
+	_, hasWall := e.getRoomEffect(inst.RoomNumber, 516)
+
+	if !hasWall &&
+		!inst.HasStatEffect(RestrainedEffect) &&
 		(!target.Joined || target.CombatTarget == nil) {
 
 		target.CombatTarget = &CombatTarget{
@@ -4269,7 +4401,6 @@ func (e *GameEngine) monsterCombatTick(inst *MonsterInstance, def *gameworld.Mon
 		}
 		target.Joined = true
 	}
-
 	var playerMsgs []string
 	var roomMsgs []string
 
@@ -4394,35 +4525,40 @@ func (e *GameEngine) monsterCombatTick(inst *MonsterInstance, def *gameworld.Mon
 	}
 
 	// ------------------------------------------------------------
+	// ------------------------------------------------------------
 	// FLEE BEHAVIOR
 	// ------------------------------------------------------------
 
-	if inst.Alive && inst.CurrentHP > 0 && inst.CommanderID == "" {
-		hpPct := inst.CurrentHP * 100 / max(
-			1,
-			def.Body+def.ExtraBody,
-		)
-
-		shouldFlee := false
-
-		switch {
-		case def.Strategy >= 501:
-			// Fight to death — never flee.
-
-		case def.Strategy >= 301 && def.Strategy < 500:
-			shouldFlee = hpPct < 30
-
-		case def.Strategy >= 201 && def.Strategy < 300:
-			shouldFlee = hpPct < 50
-
-		case def.Strategy >= 1 && def.Strategy < 200:
-			shouldFlee = hpPct < 60
-		}
-
-		if shouldFlee {
-			e.monsterFlee(inst, def)
-		}
+	if monsterShouldFlee(inst, def) {
+		e.monsterFlee(inst, def)
 	}
+}
+
+func monsterShouldFlee(inst *MonsterInstance, def *gameworld.MonsterDef) bool {
+	if !inst.Alive || inst.CurrentHP <= 0 || inst.CommanderID != "" {
+		return false
+	}
+
+	hpPct := inst.CurrentHP * 100 / max(
+		1,
+		def.Body+def.ExtraBody,
+	)
+
+	switch {
+	case def.Strategy >= 501:
+		return false
+
+	case def.Strategy >= 301 && def.Strategy < 500:
+		return hpPct < 30
+
+	case def.Strategy >= 201 && def.Strategy < 300:
+		return hpPct < 50
+
+	case def.Strategy >= 1 && def.Strategy < 200:
+		return hpPct < 60
+	}
+
+	return false
 }
 
 func (e *GameEngine) monsterFlee(inst *MonsterInstance, def *gameworld.MonsterDef) {

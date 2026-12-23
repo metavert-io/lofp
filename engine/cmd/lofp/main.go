@@ -163,6 +163,7 @@ func main() {
 	ge.StartRegenCycle()
 	ge.StartCEventLoop()
 	ge.StartMonsterLoop()
+	ge.StartRoomEffectLoop()
 	ge.StartMonsterSpawnLoop()
 
 	// Start telnet server (for MUD clients)

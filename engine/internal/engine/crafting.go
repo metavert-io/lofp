@@ -812,8 +812,8 @@ func metalDifficulty(metal string) (int, int) {
 
 func (e *GameEngine) doCraft(ctx context.Context, player *Player, args []string) *CommandResult {
 	if len(args) == 0 {
-		// List available recipes
 		var recipes []string
+
 		for _, def := range e.items {
 			if containsFlag(def.Flags, "CRAFTABLE") {
 				name := e.nouns[def.NameID]
@@ -822,70 +822,108 @@ func (e *GameEngine) doCraft(ctx context.Context, player *Player, args []string)
 				}
 			}
 		}
+
 		if len(recipes) == 0 {
-			return &CommandResult{Messages: []string{"No craftable recipes are known."}}
+			return &CommandResult{
+				Messages: []string{"No craftable recipes are known."},
+			}
 		}
+
 		sort.Strings(recipes)
+
 		msgs := []string{"You can craft the following items:"}
 		for _, r := range recipes {
 			msgs = append(msgs, fmt.Sprintf("  %s", r))
 		}
+
 		msgs = append(msgs, "Use CRAFT <item> to begin crafting.")
 		return &CommandResult{Messages: msgs}
 	}
 
-	room := e.rooms[player.RoomNumber]
-	if room == nil {
-		return &CommandResult{Messages: []string{"You can't craft here."}}
+	if player.CraftingStep > 0 {
+		return &CommandResult{
+			Messages: []string{
+				fmt.Sprintf("You are already crafting a %s.", player.CraftingItem),
+			},
+		}
 	}
 
-	// Determine which workshop we're in
+	room := e.rooms[player.RoomNumber]
+	if room == nil {
+		return &CommandResult{
+			Messages: []string{"You can't craft here."},
+		}
+	}
+
 	isForge := containsModifier(room.Modifiers, "FORGE")
 	isLoom := containsModifier(room.Modifiers, "LOOM")
 	isFletcher := containsModifier(room.Modifiers, "FLETCHER")
+
 	if !isForge && !isLoom && !isFletcher {
-		return &CommandResult{Messages: []string{"You need to be at a workshop (forge, loom, or fletcher) to craft."}}
+		return &CommandResult{
+			Messages: []string{
+				"You need to be at a workshop (forge, loom, or fletcher) to craft.",
+			},
+		}
 	}
 
 	target := strings.ToLower(strings.Join(args, " "))
 
-	// Find a CRAFTABLE item matching the target
 	for _, def := range e.items {
 		if !containsFlag(def.Flags, "CRAFTABLE") {
 			continue
 		}
+
 		name := strings.ToLower(e.nouns[def.NameID])
 		if !strings.HasPrefix(name, target) {
 			continue
 		}
 
-		// Check workshop match
 		skillNeeded := 0
 		skillID := 0
 		skillName := ""
 
-		if isWeapon(def.Type) || def.Type == "ARMOR" {
-			if !isForge {
-				return &CommandResult{Messages: []string{"You need a forge to craft that."}}
+		isWood := strings.EqualFold(def.Substance, "WOOD")
+
+		// Woodworking takes precedence over weapon type.
+		if isWood {
+			if !isFletcher {
+				return &CommandResult{
+					Messages: []string{
+						"You need a fletcher's workshop to craft that.",
+					},
+				}
 			}
+
+			skillID = 18
+			skillName = "Wood Lore"
+			skillNeeded = def.Parameter1
+
+		} else if isWeapon(def.Type) || def.Type == "ARMOR" {
+			if !isForge {
+				return &CommandResult{
+					Messages: []string{"You need a forge to craft that."},
+				}
+			}
+
 			skillID = 8
 			skillName = "Weaponsmithing"
+
 			if isWeapon(def.Type) {
 				skillNeeded = def.Parameter1
 			} else {
 				skillNeeded = def.Weight / 3
 			}
-		} else if def.Substance == "WOOD" {
-			if !isFletcher {
-				return &CommandResult{Messages: []string{"You need a fletcher's workshop to craft that."}}
-			}
-			skillID = 18
-			skillName = "Wood Lore"
-			skillNeeded = def.Parameter1
+
 		} else if def.Substance == "CLOTH" || def.Substance == "SOFTMETAL" {
 			if !isLoom && !isForge {
-				return &CommandResult{Messages: []string{"You need a loom or forge to craft that."}}
+				return &CommandResult{
+					Messages: []string{
+						"You need a loom or forge to craft that.",
+					},
+				}
 			}
+
 			if def.Substance == "SOFTMETAL" {
 				skillID = 0
 				skillName = "Jeweler"
@@ -893,7 +931,9 @@ func (e *GameEngine) doCraft(ctx context.Context, player *Player, args []string)
 				skillID = 15
 				skillName = "Dyeing/Weaving"
 			}
+
 			skillNeeded = def.Parameter2
+
 		} else {
 			if isForge {
 				skillID = 8
@@ -907,181 +947,326 @@ func (e *GameEngine) doCraft(ctx context.Context, player *Player, args []string)
 		}
 
 		playerSkill := player.Skills[skillID]
+
 		if playerSkill < skillNeeded {
-			return &CommandResult{Messages: []string{
-				fmt.Sprintf("Your %s skill (%d) is not high enough to craft that. You need at least %d.", skillName, playerSkill, skillNeeded),
-			}}
+			return &CommandResult{
+				Messages: []string{
+					fmt.Sprintf(
+						"Your %s skill (%d) is not high enough to craft that. You need at least %d.",
+						skillName, playerSkill, skillNeeded,
+					),
+				},
+			}
 		}
 
-		// For weapons at the forge, enter the CRAFT→WORK cycle instead of instant creation
+		// Woodworking cycle.
+		if isWood {
+			player.CraftingItem = name
+			player.CraftingStep = 1
+			player.CraftingMetal = ""
+
+			e.SavePlayer(ctx, player)
+
+			return &CommandResult{
+				Messages: []string{
+					fmt.Sprintf("You begin to plan the crafting of your %s...", name),
+					"[Next, work your item from a substance, e.g., \"WORK TEAK.\"]",
+				},
+				RoomBroadcast: []string{
+					fmt.Sprintf("%s studies the workbench, planning something.", player.FirstName),
+				},
+				PlayerState: player,
+			}
+		}
+
+		// Weapon forging cycle.
 		if isForge && isWeapon(def.Type) {
 			player.CraftingItem = name
 			player.CraftingStep = 1
-			player.CraftingMetal = "" // will be set by WORK <metal>
+			player.CraftingMetal = ""
+
+			e.SavePlayer(ctx, player)
+
 			return &CommandResult{
 				Messages: []string{
 					fmt.Sprintf("You begin to plan the crafting of your %s...", name),
 					"[Next, work your item from a substance, e.g., \"WORK IRON.\"]",
 				},
-				RoomBroadcast: []string{fmt.Sprintf("%s studies a forge, planning something.", player.FirstName)},
+				RoomBroadcast: []string{
+					fmt.Sprintf("%s studies a forge, planning something.", player.FirstName),
+				},
+				PlayerState: player,
 			}
 		}
 
-		// Non-weapon crafting: immediate creation (original behavior)
-		// Check for material in inventory
-		materialFound := false
+		// Other crafting professions retain existing behavior.
 		materialIdx := -1
 		materialAdj := 0
+
 		for j, ii := range player.Inventory {
 			mDef := e.items[ii.Archetype]
 			if mDef == nil {
 				continue
 			}
+
 			if mDef.Type == "MATERIAL" || mDef.Type == "MATERIAL2" {
-				// Check if material's PARAMETER2 matches the skill
 				if mDef.Parameter2 == skillID || mDef.Parameter2 == 0 {
-					materialFound = true
 					materialIdx = j
+
 					if mDef.Parameter1 > 0 {
-						materialAdj = mDef.Parameter1 // adjective from material
+						materialAdj = mDef.Parameter1
 					}
+
 					break
 				}
 			}
 		}
 
-		if !materialFound {
-			return &CommandResult{Messages: []string{"You don't have the right materials. You need refined material (smelt ore, or forage wood/cloth)."}}
+		if materialIdx < 0 {
+			return &CommandResult{
+				Messages: []string{
+					"You don't have the right materials. You need refined material (smelt ore, or forage wood/cloth).",
+				},
+			}
 		}
 
-		// Consume material
-		player.Inventory = append(player.Inventory[:materialIdx], player.Inventory[materialIdx+1:]...)
+		player.Inventory = append(
+			player.Inventory[:materialIdx],
+			player.Inventory[materialIdx+1:]...,
+		)
 
-		// Create the item
 		item := InventoryItem{
 			Archetype: def.Number,
-			Adj1:      materialAdj, // material adjective
+			Adj1:      materialAdj,
 		}
+
 		player.Inventory = append(player.Inventory, item)
 		e.SavePlayer(ctx, player)
 
 		itemName := e.formatItemName(def, item.Adj1, item.Adj2, item.Adj3)
+
 		return &CommandResult{
-			Messages:      []string{fmt.Sprintf("You carefully craft %s!", itemName)},
-			RoomBroadcast: []string{fmt.Sprintf("%s works diligently at the workshop.", player.FirstName)},
-			PlayerState:   player,
+			Messages: []string{
+				fmt.Sprintf("You carefully craft %s!", itemName),
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf("%s works diligently at the workshop.", player.FirstName),
+			},
+			PlayerState: player,
 		}
 	}
 
-	return &CommandResult{Messages: []string{fmt.Sprintf("You don't know how to craft '%s'.", target)}}
+	return &CommandResult{
+		Messages: []string{
+			fmt.Sprintf("You don't know how to craft '%s'.", target),
+		},
+	}
 }
 
 // ---- WORK (Forging Cycle) ----
 
+// ---- WORK (Crafting Cycle) ----
+
 func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) *CommandResult {
 	if player.CraftingStep <= 0 {
-		return &CommandResult{Messages: []string{"You aren't crafting anything. Use CRAFT <item> first."}}
+		return &CommandResult{
+			Messages: []string{
+				"You aren't crafting anything. Use CRAFT <item> first.",
+			},
+		}
+	}
+
+	// Find the planned recipe.
+	var craftDef *gameworld.ItemDef
+
+	for _, def := range e.items {
+		if !containsFlag(def.Flags, "CRAFTABLE") {
+			continue
+		}
+
+		name := strings.ToLower(e.nouns[def.NameID])
+
+		if name == player.CraftingItem {
+			craftDef = def
+			break
+		}
+	}
+
+	if craftDef == nil {
+		player.CraftingStep = 0
+		player.CraftingItem = ""
+		player.CraftingMetal = ""
+
+		e.SavePlayer(ctx, player)
+
+		return &CommandResult{
+			Messages: []string{
+				"Something went wrong with your crafting.",
+			},
+		}
 	}
 
 	room := e.rooms[player.RoomNumber]
-	if room == nil || !containsModifier(room.Modifiers, "FORGE") {
-		return &CommandResult{Messages: []string{"You need to be at a forge to work metal."}}
+	if room == nil {
+		return &CommandResult{
+			Messages: []string{"You can't work here."},
+		}
 	}
 
-	// Check roundtime
+	isWood := strings.EqualFold(craftDef.Substance, "WOOD")
+
+	// Check the appropriate workshop.
+	if isWood {
+		if !containsModifier(room.Modifiers, "FLETCHER") {
+			return &CommandResult{
+				Messages: []string{
+					"You need to be at a fletcher's workshop to work wood.",
+				},
+			}
+		}
+	} else {
+		if !containsModifier(room.Modifiers, "FORGE") {
+			return &CommandResult{
+				Messages: []string{
+					"You need to be at a forge to work metal.",
+				},
+			}
+		}
+	}
+
+	// Check roundtime.
 	if player.RoundTimeExpiry.After(time.Now()) {
 		remaining := time.Until(player.RoundTimeExpiry).Seconds()
-		return &CommandResult{Messages: []string{fmt.Sprintf("You are still working... %.0f seconds remaining.", remaining+0.5)}}
+
+		return &CommandResult{
+			Messages: []string{
+				fmt.Sprintf("You are still working... %.0f seconds remaining.", remaining+0.5),
+			},
+		}
 	}
 
+	// Route wooden items to the woodworking cycle.
+	if isWood {
+		return e.doWorkWood(ctx, player, args, craftDef)
+	}
+
+	// Metal forging cycle.
 	switch player.CraftingStep {
-	case 1: // Planned → need WORK <metal> to heat
+
+	case 1: // Planned -> Heat metal
+
 		if len(args) == 0 {
-			return &CommandResult{Messages: []string{"Work with what metal? e.g., WORK IRON"}}
+			return &CommandResult{
+				Messages: []string{
+					"Work with what metal? e.g., WORK IRON",
+				},
+			}
 		}
+
 		metal := strings.ToLower(strings.Join(args, " "))
-		// "work metal" by itself — prompt for specific type
+
 		if metal == "metal" {
-			return &CommandResult{Messages: []string{"Which metal? e.g., WORK IRON, WORK STEEL, WORK COPPER"}}
+			return &CommandResult{
+				Messages: []string{
+					"Which metal? e.g., WORK IRON, WORK STEEL, WORK COPPER",
+				},
+			}
 		}
 
-		// Find matching material in inventory
 		materialIdx := -1
-		materialAdj := 0
+		selectedMetal := ""
 
-		// Search inventory for the material
 		for j, ii := range player.Inventory {
 			mDef := e.items[ii.Archetype]
 			if mDef == nil {
 				continue
 			}
 
-			// Check if it's a material for Weaponsmithing (Skill 8)
-			if (mDef.Type == "MATERIAL" || mDef.Type == "MATERIAL2" || mDef.Type == "MISC") && (mDef.Parameter2 == 8 || mDef.Parameter2 == 0) {
-
-				// Get the names for comparison
-				mNoun := strings.ToLower(e.getItemNounName(mDef)) // e.g., "metal"
-				instAdj := strings.ToLower(e.getAdjName(ii.Adj1)) // e.g., "copper"
-
-				// FLEXIBLE MATCHING:
-				// Check if the user's input matches the adjective, the noun, or the combined name
-				fullItemName := instAdj + " " + mNoun // e.g., "copper metal"
-
-				if metal == instAdj || metal == mNoun || metal == fullItemName ||
-					strings.Contains(fullItemName, metal) {
-
-					materialIdx = j
-					materialAdj = ii.Adj1
-					break
-				}
+			if mDef.Type != "MATERIAL" &&
+				mDef.Type != "MATERIAL2" &&
+				mDef.Type != "MISC" {
+				continue
 			}
-		}
-		if materialIdx < 0 {
-			// Also accept the metal name directly as a known metal type
-			knownMetals := []string{"copper", "iron", "brass", "bronze", "steel", "truesteel", "randar", "elkyri"}
+
+			if mDef.Parameter2 != 8 && mDef.Parameter2 != 0 {
+				continue
+			}
+
+			// Determine the actual material adjective.
+			adjID := ii.Adj1
+
+			if adjID == 0 {
+				adjID = mDef.Parameter1
+			}
+
+			mNoun := strings.ToLower(e.getItemNounName(mDef))
+			mAdj := strings.ToLower(e.getAdjName(adjID))
+
+			fullName := strings.TrimSpace(mAdj + " " + mNoun)
+
+			// Never match generic "metal" or partial names.
+			if mAdj != "" {
+				if metal != mAdj && metal != fullName {
+					continue
+				}
+
+				selectedMetal = mAdj
+			} else {
+				if metal != mNoun {
+					continue
+				}
+
+				selectedMetal = mNoun
+			}
+
+			// Verify this is a recognized forging metal.
 			validMetal := false
-			for _, km := range knownMetals {
-				if metal == km {
+
+			for _, km := range []string{
+				"copper", "iron", "brass", "bronze",
+				"steel", "truesteel", "randar", "elkyri",
+			} {
+				if selectedMetal == km {
 					validMetal = true
 					break
 				}
 			}
+
 			if !validMetal {
-				return &CommandResult{Messages: []string{fmt.Sprintf("You don't have any %s metal to work with.", metal)}}
+				continue
 			}
-			// Look for any material in inventory
-			for j, ii := range player.Inventory {
-				mDef := e.items[ii.Archetype]
-				if mDef == nil {
-					continue
-				}
-				if mDef.Type == "MATERIAL" || mDef.Type == "MATERIAL2" {
-					if mDef.Parameter2 == 8 || mDef.Parameter2 == 0 {
-						materialIdx = j
-						if mDef.Parameter1 > 0 {
-							materialAdj = mDef.Parameter1
-						}
-						break
-					}
-				}
-			}
-			if materialIdx < 0 {
-				return &CommandResult{Messages: []string{fmt.Sprintf("You don't have any %s metal to work with.", metal)}}
+
+			materialIdx = j
+			break
+		}
+
+		// No fallback to other materials!
+		if materialIdx < 0 {
+			return &CommandResult{
+				Messages: []string{
+					fmt.Sprintf("You don't have any %s metal to work with.", metal),
+				},
 			}
 		}
 
-		// Consume material
-		player.Inventory = append(player.Inventory[:materialIdx], player.Inventory[materialIdx+1:]...)
-		_ = materialAdj
+		// Consume only the requested material.
+		player.Inventory = append(
+			player.Inventory[:materialIdx],
+			player.Inventory[materialIdx+1:]...,
+		)
 
-		player.CraftingMetal = metal
+		player.CraftingMetal = selectedMetal
 		player.CraftingStep = 2
+
 		rtSec := e.SetRoundTime(player, 15)
 		e.SavePlayer(ctx, player)
 
 		return &CommandResult{
 			Messages: []string{
-				fmt.Sprintf("You place some %s metal into a mold in the forge and heat it until it is roughly the shape you desire.", metal),
+				fmt.Sprintf(
+					"You place some %s metal into a mold in the forge and heat it until it is roughly the shape you desire.",
+					selectedMetal,
+				),
 				fmt.Sprintf("[Round: %d sec]", rtSec),
 			},
 			RoomBroadcast: []string{
@@ -1090,14 +1275,19 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 			PlayerState: player,
 		}
 
-	case 2: // Heated → Hammer
+	case 2: // Heated -> Hammer
+
 		player.CraftingStep = 3
+
 		rtSec := e.SetRoundTime(player, 15)
 		e.SavePlayer(ctx, player)
 
 		return &CommandResult{
 			Messages: []string{
-				fmt.Sprintf("You remove the %s metal from the forge and begin to hammer it into shape on the anvil.", player.CraftingMetal),
+				fmt.Sprintf(
+					"You remove the %s metal from the forge and begin to hammer it into shape on the anvil.",
+					player.CraftingMetal,
+				),
 				fmt.Sprintf("[Round: %d sec]", rtSec),
 			},
 			RoomBroadcast: []string{
@@ -1106,12 +1296,13 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 			PlayerState: player,
 		}
 
-	case 3: // Hammered → Quench (skill check)
+	case 3: // Hammered -> Quench
+
 		smithSkill := player.Skills[8]
 		baseChance, _ := metalDifficulty(player.CraftingMetal)
 
-		// Add skill bonus: +3% per skill level
 		chance := baseChance + smithSkill*3
+
 		if chance > 95 {
 			chance = 95
 		}
@@ -1120,7 +1311,6 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 		rtSec := e.SetRoundTime(player, 15)
 
 		if roll > chance {
-			// Fail: restart from heating step
 			player.CraftingStep = 2
 			e.SavePlayer(ctx, player)
 
@@ -1136,27 +1326,18 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 			}
 		}
 
-		// Progress or almost done
 		player.CraftingStep = 4
 		e.SavePlayer(ctx, player)
 
-		// Almost done message
+		msg := "You quench the hot metal in a pool of water. Pleased with your progress, you surmise that it will only require a little more work."
+
 		if roll <= chance/2 {
-			return &CommandResult{
-				Messages: []string{
-					"You quench the hot metal in a pool of water. It looks like it is almost finished!",
-					fmt.Sprintf("[Round: %d sec]", rtSec),
-				},
-				RoomBroadcast: []string{
-					fmt.Sprintf("%s works diligently at the forge.", player.FirstName),
-				},
-				PlayerState: player,
-			}
+			msg = "You quench the hot metal in a pool of water. It looks like it is almost finished!"
 		}
 
 		return &CommandResult{
 			Messages: []string{
-				"You quench the hot metal in a pool of water. Pleased with your progress, you surmise that it will only require a little more work.",
+				msg,
 				fmt.Sprintf("[Round: %d sec]", rtSec),
 			},
 			RoomBroadcast: []string{
@@ -1165,8 +1346,10 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 			PlayerState: player,
 		}
 
-	case 4: // Quenched → Buff
+	case 4: // Quenched -> Buff
+
 		player.CraftingStep = 5
+
 		rtSec := e.SetRoundTime(player, 15)
 		e.SavePlayer(ctx, player)
 
@@ -1181,42 +1364,13 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 			PlayerState: player,
 		}
 
-	case 5: // Buffed → Sharpen (complete!)
-		player.CraftingStep = 0
+	case 5: // Buffed -> Sharpen and complete
+
 		rtSec := e.SetRoundTime(player, 15)
 
-		// Find the CRAFTABLE item definition matching the crafting item
-		var weaponDef *gameworld.ItemDef
-		for _, def := range e.items {
-			if !containsFlag(def.Flags, "CRAFTABLE") {
-				continue
-			}
-			if !isWeapon(def.Type) {
-				continue
-			}
-			name := strings.ToLower(e.nouns[def.NameID])
-			if name == player.CraftingItem {
-				weaponDef = def
-				break
-			}
-		}
-
-		if weaponDef == nil {
-			player.CraftingMetal = ""
-			player.CraftingItem = ""
-			e.SavePlayer(ctx, player)
-
-			return &CommandResult{
-				Messages: []string{
-					"Something went wrong with your crafting.",
-					fmt.Sprintf("[Round: %d sec]", rtSec),
-				},
-			}
-		}
-
-		// Find the adjective ID for the metal name
 		metalAdj := 0
 		metalLower := strings.ToLower(player.CraftingMetal)
+
 		for id, adjName := range e.adjectives {
 			if strings.ToLower(adjName) == metalLower {
 				metalAdj = id
@@ -1224,31 +1378,44 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 			}
 		}
 
-		// Create the weapon
 		item := InventoryItem{
-			Archetype: weaponDef.Number,
+			Archetype: craftDef.Number,
 			Adj1:      metalAdj,
 		}
+
 		player.Inventory = append(player.Inventory, item)
 
-		// Award XP
 		_, xpAward := metalDifficulty(player.CraftingMetal)
 		player.Experience += xpAward
 
-		itemName := e.formatItemName(weaponDef, item.Adj1, item.Adj2, item.Adj3)
+		itemName := e.formatItemName(
+			craftDef,
+			item.Adj1,
+			item.Adj2,
+			item.Adj3,
+		)
+
 		craftingMetal := player.CraftingMetal
 		craftingItem := player.CraftingItem
 
+		player.CraftingStep = 0
 		player.CraftingMetal = ""
 		player.CraftingItem = ""
+
 		e.SavePlayer(ctx, player)
 
 		msgs := []string{
-			fmt.Sprintf("You carefully sharpen your weapon on a large whetstone until its cutting edge is honed to deadly precision. Your %s %s is complete!", craftingMetal, craftingItem),
+			fmt.Sprintf(
+				"You carefully sharpen your weapon on a large whetstone until its cutting edge is honed to deadly precision. Your %s %s is complete!",
+				craftingMetal,
+				craftingItem,
+			),
 		}
 
 		if xpAward > 0 {
-			msgs = append(msgs, fmt.Sprintf("You have been awarded %d experience points.", xpAward))
+			msgs = append(msgs,
+				fmt.Sprintf("You have been awarded %d experience points.", xpAward),
+			)
 		}
 
 		msgs = append(msgs, fmt.Sprintf("[Round: %d sec]", rtSec))
@@ -1262,9 +1429,285 @@ func (e *GameEngine) doWork(ctx context.Context, player *Player, args []string) 
 		}
 
 	default:
+
 		player.CraftingStep = 0
 		player.CraftingItem = ""
 		player.CraftingMetal = ""
+
+		e.SavePlayer(ctx, player)
+
+		return &CommandResult{
+			Messages: []string{
+				"Your crafting state was invalid. It has been reset.",
+			},
+		}
+	}
+}
+
+// ---- WORK (Woodworking Cycle) ----
+
+func (e *GameEngine) doWorkWood(
+	ctx context.Context,
+	player *Player,
+	args []string,
+	craftDef *gameworld.ItemDef,
+) *CommandResult {
+
+	isArrow := craftDef.Type == "AMMO"
+	isBow := craftDef.Type == "BOW_WEAPON"
+
+	switch player.CraftingStep {
+
+	case 1: // Planned -> Select and cut wood
+
+		if len(args) == 0 {
+			return &CommandResult{
+				Messages: []string{
+					"Work with what wood? e.g., WORK TEAK",
+				},
+			}
+		}
+
+		wood := strings.ToLower(strings.Join(args, " "))
+
+		if wood == "wood" {
+			return &CommandResult{
+				Messages: []string{
+					"Which wood? e.g., WORK TEAK, WORK ROSEWOOD",
+				},
+			}
+		}
+
+		materialIdx := -1
+		selectedWood := ""
+
+		for j, ii := range player.Inventory {
+			mDef := e.items[ii.Archetype]
+			if mDef == nil {
+				continue
+			}
+
+			if ii.Archetype == 1672 {
+				fmt.Printf("[TEAK] %+v\n", *mDef)
+			}
+
+			if mDef.Type != "MATERIAL" && mDef.Type != "MATERIAL2" {
+				continue
+			}
+
+			if !strings.EqualFold(mDef.Substance, "WOOD") {
+				continue
+			}
+
+			if mDef.Parameter2 != 18 && mDef.Parameter2 != 0 {
+				continue
+			}
+
+			mNoun := strings.ToLower(e.getItemNounName(mDef))
+
+			adjID := ii.Adj1
+			if adjID == 0 {
+				adjID = mDef.Parameter1
+			}
+
+			mAdj := strings.ToLower(e.getAdjName(adjID))
+
+			fullName := strings.TrimSpace(mAdj + " " + mNoun)
+
+			if wood != mNoun &&
+				wood != mAdj &&
+				wood != fullName {
+				continue
+			}
+
+			// Preserve the material adjective for the finished item.
+			selectedWood = mAdj
+
+			if selectedWood == "" {
+				selectedWood = mNoun
+			}
+
+			materialIdx = j
+			break
+		}
+
+		if materialIdx < 0 {
+			return &CommandResult{
+				Messages: []string{
+					fmt.Sprintf("You don't have any %s to work with.", wood),
+				},
+			}
+		}
+
+		// Consume only the requested wood.
+		player.Inventory = append(
+			player.Inventory[:materialIdx],
+			player.Inventory[materialIdx+1:]...,
+		)
+
+		player.CraftingMetal = selectedWood
+		player.CraftingStep = 2
+
+		rtSec := e.SetRoundTime(player, 15)
+		e.SavePlayer(ctx, player)
+
+		msg := fmt.Sprintf(
+			"You carefully cut the %s into the rough shape you desire.",
+			selectedWood,
+		)
+
+		if isArrow {
+			msg = fmt.Sprintf(
+				"You carefully cut the %s into slender shafts.",
+				selectedWood,
+			)
+		} else if isBow {
+			msg = fmt.Sprintf(
+				"You carefully cut the %s into a rough bow stave.",
+				selectedWood,
+			)
+		}
+
+		return &CommandResult{
+			Messages: []string{
+				msg,
+				fmt.Sprintf("[Round: %d sec]", rtSec),
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf("%s works diligently at the workbench.", player.FirstName),
+			},
+			PlayerState: player,
+		}
+
+	case 2: // Cut -> Shape
+
+		woodSkill := player.Skills[18]
+
+		chance := 50 + woodSkill*3
+
+		if chance > 95 {
+			chance = 95
+		}
+
+		roll := rand.Intn(100) + 1
+		rtSec := e.SetRoundTime(player, 15)
+
+		if roll > chance {
+			e.SavePlayer(ctx, player)
+
+			return &CommandResult{
+				Messages: []string{
+					"You examine your work carefully and decide that it will require more shaping.",
+					fmt.Sprintf("[Round: %d sec]", rtSec),
+				},
+				RoomBroadcast: []string{
+					fmt.Sprintf("%s works diligently at the workbench.", player.FirstName),
+				},
+				PlayerState: player,
+			}
+		}
+
+		player.CraftingStep = 3
+		e.SavePlayer(ctx, player)
+
+		msg := "You carefully carve and smooth the wood. Your work is nearly complete!"
+
+		if isArrow {
+			msg = "You carefully shape and straighten the wooden shafts."
+		} else if isBow {
+			msg = "You carefully carve and tiller the bow, testing the flexibility of its limbs."
+		}
+
+		return &CommandResult{
+			Messages: []string{
+				msg,
+				fmt.Sprintf("[Round: %d sec]", rtSec),
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf("%s works diligently at the workbench.", player.FirstName),
+			},
+			PlayerState: player,
+		}
+
+	case 3: // Shaped -> Finish
+
+		wood := player.CraftingMetal
+		woodAdj := 0
+
+		for id, adjName := range e.adjectives {
+			if strings.EqualFold(adjName, wood) {
+				woodAdj = id
+				break
+			}
+		}
+
+		item := InventoryItem{
+			Archetype: craftDef.Number,
+			Adj1:      woodAdj,
+		}
+
+		if craftDef.Type == "AMMO" {
+			item.Val2 = craftDef.Parameter2
+			if item.Val2 < 1 {
+				item.Val2 = 1
+			}
+		}
+
+		player.Inventory = append(player.Inventory, item)
+
+		itemName := e.formatItemName(
+			craftDef,
+			item.Adj1,
+			item.Adj2,
+			item.Adj3,
+		)
+
+		rtSec := e.SetRoundTime(player, 15)
+
+		msg := fmt.Sprintf(
+			"You carefully sand and polish the wood, completing %s!",
+			itemName,
+		)
+
+		if isArrow {
+			msg = fmt.Sprintf(
+				"You attach the arrowheads and fletchings to the shafts, completing %s!",
+				itemName,
+			)
+		} else if isBow {
+			msg = fmt.Sprintf(
+				"You carefully string and test the bow, completing %s!",
+				itemName,
+			)
+		}
+
+		player.CraftingStep = 0
+		player.CraftingItem = ""
+		player.CraftingMetal = ""
+
+		player.Experience += 100
+
+		e.SavePlayer(ctx, player)
+
+		return &CommandResult{
+			Messages: []string{
+				msg,
+				fmt.Sprintf("[+%d experience]", 100),
+				fmt.Sprintf("[Round: %d sec]", rtSec),
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf("%s finishes crafting %s!", player.FirstName, itemName),
+			},
+			PlayerState: player,
+		}
+
+	default:
+
+		player.CraftingStep = 0
+		player.CraftingItem = ""
+		player.CraftingMetal = ""
+
+		e.SavePlayer(ctx, player)
 
 		return &CommandResult{
 			Messages: []string{

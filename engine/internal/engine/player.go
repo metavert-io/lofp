@@ -445,7 +445,7 @@ func formatEffectiveStat(player *Player, stat StatID, base int) string {
 	return fmt.Sprintf("%d", effective)
 }
 
-func (p *Player) ApplyStatEffect(effectID int, source EffectSource, stat StatID, modifier int, duration time.Duration, ticks int) bool {
+func (p *Player) ApplyStatEffect(effectID int, source EffectSource, stat StatID, modifier int, duration time.Duration, ticks int, maxDuration time.Duration) bool {
 
 	// Haste and Slow cancel each other.
 	switch stat {
@@ -460,19 +460,50 @@ func (p *Player) ApplyStatEffect(effectID int, source EffectSource, stat StatID,
 			p.RemoveStatEffect(HasteBuff)
 			return false
 		}
+
 	case SleepEffect:
 		p.Sleeping = true
 		p.Position = 2
+
 	case FlyBuff:
 		p.CanFly = true
+
+	case StunnedEffect:
+		if _, ok := p.HasStatEffect(StunnedEffect); ok {
+			return false
+		}
+
+		p.Stunned = true
 	}
 
-	expiresAt := time.Now().Add(duration)
+	now := time.Now()
+	expiresAt := now.Add(duration)
+
+	// Cap the initial duration for stackable effects.
+	if maxDuration > 0 {
+		maxExpiry := now.Add(maxDuration)
+
+		if expiresAt.After(maxExpiry) {
+			expiresAt = maxExpiry
+		}
+	}
 
 	for i := range p.ActiveStatEffects {
 		effect := &p.ActiveStatEffects[i]
 
 		if effect.EffectID == effectID && effect.Source == source {
+
+			// Stack duration without stacking modifiers.
+			if maxDuration > 0 && effect.ExpiresAt.After(now) {
+				expiresAt = effect.ExpiresAt.Add(duration)
+
+				maxExpiry := now.Add(maxDuration)
+
+				if expiresAt.After(maxExpiry) {
+					expiresAt = maxExpiry
+				}
+			}
+
 			effect.Stat = stat
 			effect.Modifier = modifier
 			effect.ExpiresAt = expiresAt

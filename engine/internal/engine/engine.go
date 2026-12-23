@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/metavert-io/lofp/internal/gameworld"
@@ -150,6 +151,7 @@ type GameEngine struct {
 	rooms                map[int]*gameworld.Room
 	monsters             map[int]*gameworld.MonsterDef
 	Macros               map[int]*gameworld.ScriptMacro
+	regions              map[int]*gameworld.Region
 	startRoom            int
 	departRoom           int // safe room for DEPART (bump room)
 	sessions             SessionProvider
@@ -158,7 +160,11 @@ type GameEngine struct {
 	localRoomBroadcast   LocalRoomBroadcastFunc
 	sendToPlayer         PlayerMessageFunc
 	monsterMgr           *monsterManager
-	RegionWeather        map[int]int                        // region -> weather state
+	RegionWeather        map[int]int // region -> weather state
+	RegionWeatherShift   map[int]int
+	weatherMu            sync.RWMutex
+	roomEffects          map[int][]RoomEffect
+	roomEffectMu         sync.RWMutex
 	monsterLists         []gameworld.MonsterList            // base + current season MLISTs
 	baseMonsterLists     []gameworld.MonsterList            // always-loaded MLISTs
 	seasonalMonsterLists map[string][]gameworld.MonsterList // per-season MLISTs
@@ -412,6 +418,12 @@ func (e *GameEngine) ApplyParsedData(parsed *gameworld.ParsedData) ScriptApplySt
 		e.rooms[parsed.Rooms[i].Number] = &parsed.Rooms[i]
 		stats.Rooms++
 	}
+
+	// Load region definitions.
+	if e.regions == nil {
+		e.regions = make(map[int]*gameworld.Region)
+	}
+
 	for i := range parsed.Items {
 		e.items[parsed.Items[i].Number] = &parsed.Items[i]
 		stats.Items++
@@ -535,6 +547,8 @@ func NewGameEngine(db *mongo.Database, parsed *gameworld.ParsedData) *GameEngine
 		items:        make(map[int]*gameworld.ItemDef),
 		traits:       make(map[string]*gameworld.TraitDef),
 		rooms:        make(map[int]*gameworld.Room),
+		roomEffects:  make(map[int][]RoomEffect),
+		regions:      make(map[int]*gameworld.Region),
 		monsters:     make(map[int]*gameworld.MonsterDef),
 		bodyPartDefs: make(map[int]*gameworld.BodyPartDef),
 		bodyTypeDefs: make(map[string]*gameworld.BodyTypeDef),
@@ -553,6 +567,9 @@ func NewGameEngine(db *mongo.Database, parsed *gameworld.ParsedData) *GameEngine
 	}
 	for i := range parsed.Macros {
 		e.Macros[parsed.Macros[i].Number] = &parsed.Macros[i]
+	}
+	for i := range parsed.Regions {
+		e.regions[parsed.Regions[i].ID] = &parsed.Regions[i]
 	}
 
 	for i := range parsed.Items {
@@ -1576,7 +1593,7 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 		"GRIN", "FROWN", "SIGH", "SHRUG", "WINK", "CRY", "DANCE",
 		"HUG", "KISS", "POKE", "TICKLE", "SLAP", "HOWL",
 		"PACE", "FIDGET", "SHIVER", "SNORT", "GROAN", "MUMBLE",
-		"BABBLE", "BEAM", "SWOON", "TOAST", "SHUDDER", "POINT",
+		"BABBLE", "BEAM", "SWOON", "TOAST", "SHUDDER",
 		"KICK", "KNOCK", "PET", "PUNCH", "SPIT",
 		"GAZE", "GLARE", "SCOWL", "COMFORT", "YAWN",
 		"BLINK", "BLUSH", "CRINGE", "CUDDLE", "COUGH", "FURROW",
@@ -1611,6 +1628,9 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 
 		// No room script, use normal emote.
 		return e.processEmote(player, verb, args)
+	case "POINT":
+		return e.doPoint(ctx, player, args)
+
 	case "ACT":
 		if len(args) == 0 {
 			return &CommandResult{Messages: []string{"Act how?"}}
@@ -1729,6 +1749,8 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 				msgs = append(msgs, fmt.Sprintf("You discover %s hiding here!", name))
 			}
 		}
+
+		msgs = append(msgs, e.searchHiddenMonsters(player, perceptionCheck)...)
 
 		if result := e.doRoomScriptVerb(ctx, player, "SEARCH"); result != nil {
 			return result
@@ -2099,7 +2121,7 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 		return e.doStance(player, StanceWary)
 	case "MODERATE", "NORMAL":
 		return e.doStance(player, StanceNormal)
-	case "PREPARE", "INVOKE":
+	case "PREPARE", "INVOKE", "PRPE":
 		if result := e.runCommandPreverb(player, "PREP"); result != nil {
 			return result
 		}
@@ -2331,11 +2353,11 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 		return e.doReportComplete(ctx, player, args)
 	case "SNIFF", "SMELL":
 		if len(args) > 0 {
-			return e.doItemInteraction(ctx, player, "SMELL", args)
+			return e.doItemInteraction(ctx, player, "SNIFF", args)
 		}
 
-		// Check for room-level IFVERB SMELL -1 first.
-		if result := e.doRoomScriptVerb(ctx, player, "SMELL"); result != nil {
+		// Check for room-level IFVERB SNIFF -1 first.
+		if result := e.doRoomScriptVerb(ctx, player, "SNIFF"); result != nil {
 			return result
 		}
 
@@ -2513,6 +2535,49 @@ func (e *GameEngine) UpdatePlayerTimers(player *Player) []string {
 	return messages
 }
 
+func (e *GameEngine) searchHiddenMonsters(player *Player, perceptionCheck int) []string {
+	if e.monsterMgr == nil {
+		return nil
+	}
+
+	mm := e.monsterMgr
+
+	mm.mu.Lock()
+	defer mm.mu.Unlock()
+
+	var msgs []string
+
+	for i := range mm.instances {
+		inst := &mm.instances[i]
+
+		if inst.RoomNumber != player.RoomNumber || !inst.Alive || !inst.Hidden {
+			continue
+		}
+
+		def := e.monsters[inst.DefNumber]
+		if def == nil {
+			continue
+		}
+
+		// Perception versus monster hiding ability.
+		if rand.Intn(100)+perceptionCheck <= def.HideSkill {
+			continue
+		}
+
+		inst.Hidden = false
+
+		name := FormatMonsterName(def, e.monAdjs)
+
+		msgs = append(msgs, fmt.Sprintf(
+			"You discover %s%s hiding here!",
+			articleFor(name, def.Unique),
+			name,
+		))
+	}
+
+	return msgs
+}
+
 func (e *GameEngine) ProcessPeriodicStatEffects(player *Player) []string {
 	now := time.Now()
 
@@ -2525,13 +2590,16 @@ func (e *GameEngine) ProcessPeriodicStatEffects(player *Player) []string {
 
 	for _, effect := range player.ActiveStatEffects {
 
+		isDamagingRestraint := effect.Stat == RestrainedEffect && effect.Ticks > 0
+
 		// Only process periodic effects here.
 		if effect.Source != EffectSourcePoison &&
 			effect.Source != EffectSourceDisease &&
 			effect.Source != EffectUnconscious &&
 			effect.Stat != FearEffect &&
 			effect.Stat != CharmEffect &&
-			effect.Stat != RegenerationEffect {
+			effect.Stat != RegenerationEffect &&
+			!isDamagingRestraint {
 
 			active = append(active, effect)
 			continue
@@ -2539,6 +2607,73 @@ func (e *GameEngine) ProcessPeriodicStatEffects(player *Player) []string {
 
 		// Effect is not ready to tick yet.
 		if effect.ExpiresAt.After(now) {
+			active = append(active, effect)
+			continue
+		}
+
+		// --------------------------------------------------------
+		// Damaging restraints
+		// --------------------------------------------------------
+
+		if isDamagingRestraint {
+
+			if player.Dead {
+				continue
+			}
+
+			spell := FindSpellByID(effect.EffectID)
+			if spell == nil {
+				continue
+			}
+
+			damage := spell.DmgMin
+
+			if spell.DmgMax > spell.DmgMin {
+				damage += rand.Intn(
+					spell.DmgMax - spell.DmgMin + 1,
+				)
+			}
+
+			player.BodyPoints = max(0, player.BodyPoints-damage)
+
+			messages = append(
+				messages,
+				fmt.Sprintf(
+					"%s continues to damage you! [%d Damage]",
+					spell.Name,
+					damage,
+				),
+			)
+
+			effect.Ticks--
+
+			if effect.Ticks <= 0 {
+				messages = append(
+					messages,
+					"You are no longer restrained.",
+				)
+
+				if e.localRoomBroadcast != nil {
+					e.localRoomBroadcast(
+						player.RoomNumber,
+						[]string{
+							fmt.Sprintf(
+								"%s is no longer restrained.",
+								player.FirstName,
+							),
+						},
+					)
+				}
+
+				continue
+			}
+
+			interval := spell.Duration
+			if spell.TickSpeed > 0 {
+				interval = spell.TickSpeed
+			}
+
+			effect.ExpiresAt = now.Add(interval)
 			active = append(active, effect)
 			continue
 		}
@@ -2925,6 +3060,40 @@ func (e *GameEngine) RemoveExpiredStatEffects(player *Player) []string {
 	player.ActiveStatEffects = active
 
 	return messages
+}
+
+func absorbDamage(player *Player, damage int, damageType string) int {
+	if damage <= 0 {
+		return damage
+	}
+
+	damageType = strings.ToLower(damageType)
+
+	for i := range player.ActiveStatEffects {
+		effect := &player.ActiveStatEffects[i]
+
+		if !effect.Permanent && !effect.ExpiresAt.After(time.Now()) {
+			continue
+		}
+
+		switch effect.Stat {
+		case RideTheLightning:
+			if damageType != "electrical" &&
+				damageType != "electric" &&
+				damageType != "lightning" {
+				continue
+			}
+
+		default:
+			continue
+		}
+
+		effect.Absorbed += damage / 2
+		effect.Absorbed = min(effect.Absorbed, player.MaxMana)
+		return 0
+	}
+
+	return damage
 }
 
 // allVerbs is the canonical list of all recognized command verbs.
@@ -3788,17 +3957,9 @@ func (e *GameEngine) doLook(player *Player) *CommandResult {
 			if p.Hidden || p.Invisible || p.GMInvis {
 				continue
 			}
-			posDesc := ""
-			switch p.Position {
-			case 1:
-				posDesc = " (sitting)"
-			case 2:
-				posDesc = " (lying down)"
-			case 3:
-				posDesc = " (kneeling)"
-			case 4:
-				posDesc = " (flying)"
-			}
+
+			posDesc := playerStatusSuffix(p)
+
 			if p.WolfForm {
 				playersHere = append(playersHere, "a wolf"+posDesc)
 			} else {
@@ -3854,9 +4015,14 @@ func (e *GameEngine) doLook(player *Player) *CommandResult {
 		}
 		msgs = append(msgs, "You see "+pList+".")
 	}
+
+	roomEffects := e.roomEffectLookLines(player.RoomNumber)
+
 	// Show monsters in the room
 	monsterLines := e.MonsterLookLines(player.RoomNumber)
+	msgs = append(msgs, roomEffects...)
 	msgs = append(msgs, monsterLines...)
+
 	// Show weather for outdoor rooms
 	if weatherLine := e.GetRoomWeather(player.RoomNumber); weatherLine != "" {
 		msgs = append(msgs, weatherLine)
@@ -3868,6 +4034,34 @@ func (e *GameEngine) doLook(player *Player) *CommandResult {
 	}
 	result.Messages = msgs
 	return result
+}
+
+func (e *GameEngine) roomHasNoun(roomNum int, nouns ...string) bool {
+	room := e.rooms[roomNum]
+	if room == nil {
+		return false
+	}
+
+	for _, ri := range room.Items {
+		if ri.IsPut {
+			continue
+		}
+
+		itemDef := e.items[ri.Archetype]
+		if itemDef == nil {
+			continue
+		}
+
+		noun := e.getItemNounName(itemDef)
+
+		for _, name := range nouns {
+			if strings.EqualFold(noun, name) {
+				return true
+			}
+		}
+	}
+
+	return false
 }
 
 func (e *GameEngine) itemExamineStats(def *gameworld.ItemDef) []string {
@@ -4091,8 +4285,8 @@ func (e *GameEngine) doLookAt(player *Player, args []string, preverb string) *Co
 	}
 
 	// Look at a monster.
-	if _, monDef := e.findMonsterInRoom(player, target); monDef != nil {
-		return e.examineMonster(monDef)
+	if inst, monDef := e.findMonsterInRoom(player, target); monDef != nil {
+		return e.examineMonster(inst, monDef)
 	}
 
 	// Check IN / ON / UNDER / BEHIND prefixes.
@@ -5145,14 +5339,24 @@ func (e *GameEngine) findMonsterInRoomEx(player *Player, target string, includeD
 }
 
 // examineMonster returns a description of a monster.
-func (e *GameEngine) examineMonster(def *gameworld.MonsterDef) *CommandResult {
+func (e *GameEngine) examineMonster(inst *MonsterInstance, def *gameworld.MonsterDef) *CommandResult {
 	name := FormatMonsterName(def, e.monAdjs)
-	var msgs []string
+	article := articleFor(name, def.Unique)
+
+	if !inst.Alive {
+		name += " (dead)"
+	} else {
+		name += monsterStatusSuffix(inst)
+	}
+
+	msgs := []string{
+		fmt.Sprintf("You see %s%s.", article, name),
+	}
+
 	if def.Description != "" {
 		msgs = append(msgs, def.Description)
-	} else {
-		msgs = append(msgs, fmt.Sprintf("You see a %s.", name))
 	}
+
 	return &CommandResult{Messages: msgs}
 }
 
@@ -5169,13 +5373,15 @@ func (e *GameEngine) examinePlayer(observer *Player, target *Player) *CommandRes
 		pronoun = "She is"
 	}
 
+	suffix := playerStatusSuffix(target)
+
 	msgs := []string{}
 	if isSelf {
-		msgs = append(msgs, "You examine yourself.")
+		msgs = append(msgs, fmt.Sprintf("You examine yourself%s.", suffix))
 	} else if target.Title != "" {
-		msgs = append(msgs, fmt.Sprintf("Before you is %s %s.", target.Title, target.FullName()))
+		msgs = append(msgs, fmt.Sprintf("Before you is %s %s%s.", target.Title, target.FullName(), suffix))
 	} else {
-		msgs = append(msgs, fmt.Sprintf("You look at %s.", target.FullName()))
+		msgs = append(msgs, fmt.Sprintf("You look at %s%s.", target.FullName(), suffix))
 	}
 
 	// Custom @line descriptions override the auto-generated race/gender line
@@ -7480,13 +7686,37 @@ func (e *GameEngine) doGetFromContainer(ctx context.Context, player *Player, raw
 	// ------------------------------------------------------------
 	// If no room container matched, try carried containers.
 	// ------------------------------------------------------------
+	// ------------------------------------------------------------
+	// If no room container matched, try carried, worn and
+	// wielded containers.
+	// ------------------------------------------------------------
 
 	if container == nil {
 		containerSkip = containerOrdSkip
 
-		for ci := range player.Inventory {
-			invContainer := &player.Inventory[ci]
+		allItems := make(
+			[]*InventoryItem,
+			0,
+			len(player.Inventory)+len(player.Worn)+2,
+		)
 
+		for i := range player.Inventory {
+			allItems = append(allItems, &player.Inventory[i])
+		}
+
+		for i := range player.Worn {
+			allItems = append(allItems, &player.Worn[i])
+		}
+
+		if player.Wielded != nil {
+			allItems = append(allItems, player.Wielded)
+		}
+
+		if player.Offhand != nil {
+			allItems = append(allItems, player.Offhand)
+		}
+
+		for _, invContainer := range allItems {
 			def := e.items[invContainer.Archetype]
 			if def == nil {
 				continue
@@ -9618,7 +9848,7 @@ func statName(stat StatID) string {
 		return "%Resist"
 	case RestrainedEffect:
 		return "Restrained"
-	case ClawGrowth:
+	case ClawGrowth, ElderWolfEffect:
 		return "Claw Damage"
 	case DefensiveBuff:
 		return "Defense"
@@ -9643,16 +9873,98 @@ func statName(stat StatID) string {
 	}
 }
 
-func formatEffectDuration(duration time.Duration) string {
-	duration = duration.Round(time.Second)
+func statusSuffix(position int, hasEffect func(StatID) bool) string {
+	var statuses []string
 
-	if duration >= time.Minute {
-		minutes := int(duration / time.Minute)
-		seconds := int(duration % time.Minute / time.Second)
-		return fmt.Sprintf("%dm %ds", minutes, seconds)
+	if hasEffect(RestrainedEffect) {
+		statuses = append(statuses, "restrained")
 	}
 
-	return fmt.Sprintf("%ds", int(duration/time.Second))
+	switch position {
+	case 1:
+		statuses = append(statuses, "sitting")
+	case 2:
+		statuses = append(statuses, "prone")
+	case 3:
+		statuses = append(statuses, "kneeling")
+	case 4:
+		statuses = append(statuses, "flying")
+	}
+
+	if hasEffect(StunnedEffect) {
+		statuses = append(statuses, "stunned")
+	}
+
+	if hasEffect(SleepEffect) {
+		statuses = append(statuses, "sleeping")
+	}
+
+	if hasEffect(SilenceEffect) {
+		statuses = append(statuses, "silenced")
+	}
+
+	if hasEffect(FearEffect) {
+		statuses = append(statuses, "frightened")
+	}
+
+	if hasEffect(CharmEffect) {
+		statuses = append(statuses, "charmed")
+	}
+
+	if hasEffect(HasteBuff) {
+		statuses = append(statuses, "hasted")
+	}
+
+	if hasEffect(SlowDebuff) {
+		statuses = append(statuses, "slowed")
+	}
+
+	if len(statuses) == 0 {
+		return ""
+	}
+
+	return " (" + strings.Join(statuses, ", ") + ")"
+}
+
+func monsterStatusSuffix(inst *MonsterInstance) string {
+	return statusSuffix(inst.Position, inst.HasStatEffect)
+}
+
+func playerStatusSuffix(player *Player) string {
+	return statusSuffix(player.Position, func(stat StatID) bool {
+		_, ok := player.HasStatEffect(stat)
+		return ok
+	})
+}
+
+func formatEffectDuration(duration time.Duration) string {
+	if duration <= 0 {
+		return "0s"
+	}
+
+	total := int64(duration.Seconds())
+
+	days := total / 86400
+	hours := (total % 86400) / 3600
+	minutes := (total % 3600) / 60
+	seconds := total % 60
+
+	var parts []string
+
+	if days > 0 {
+		parts = append(parts, fmt.Sprintf("%dd", days))
+	}
+	if hours > 0 {
+		parts = append(parts, fmt.Sprintf("%dh", hours))
+	}
+	if minutes > 0 {
+		parts = append(parts, fmt.Sprintf("%dm", minutes))
+	}
+	if seconds > 0 || len(parts) == 0 {
+		parts = append(parts, fmt.Sprintf("%ds", seconds))
+	}
+
+	return strings.Join(parts, " ")
 }
 
 func (e *GameEngine) playerDisplayName(p *Player) string {
@@ -10996,7 +11308,7 @@ func (e *GameEngine) checkTrap(player *Player, ri *gameworld.RoomItem) []string 
 	case trapType == 1: // Needle, minor poison
 		msgs = append(msgs, "A needle springs out and pricks your finger!")
 		player.Poisoned = true
-		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonMinor, time.Duration(PoisonMinor)*time.Minute, 0)
+		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonMinor, time.Minute, 0, 0)
 	case trapType == 2: // Gas, minor poison
 		msgs = append(msgs, "A cloud of noxious gas billows out!")
 		player.Poisoned = true
@@ -11005,7 +11317,8 @@ func (e *GameEngine) checkTrap(player *Player, ri *gameworld.RoomItem) []string 
 			EffectSourcePoison,
 			StatBodyPoint,
 			PoisonMinor,
-			time.Duration(PoisonMinor)*time.Minute,
+			10*time.Second,
+			0,
 			0,
 		)
 	case trapType == 3: // Acid
@@ -11025,11 +11338,11 @@ func (e *GameEngine) checkTrap(player *Player, ri *gameworld.RoomItem) []string 
 	case trapType == 5: // Needle, moderate poison
 		msgs = append(msgs, "A poison-coated needle jabs into your hand!")
 		player.Poisoned = true
-		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonModerate, time.Duration(PoisonModerate)*time.Minute, 0)
+		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonModerate, time.Minute, 0, 0)
 	case trapType == 7: // Needle, major poison
 		msgs = append(msgs, "A large needle drives deep into your finger, delivering a potent venom!")
 		player.Poisoned = true
-		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonMajor, time.Duration(PoisonMajor)*time.Minute, 0)
+		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonMajor, time.Minute, 0, 0)
 	case trapType == 8: // Explosive
 		dmg := 30 + rand.Intn(30)
 		player.BodyPoints -= dmg
@@ -11047,7 +11360,7 @@ func (e *GameEngine) checkTrap(player *Player, ri *gameworld.RoomItem) []string 
 	case trapType == 12: // Gas, moderate poison
 		msgs = append(msgs, "A thick cloud of poisonous gas engulfs you!")
 		player.Poisoned = true
-		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonModerate, time.Duration(PoisonModerate)*time.Minute, 0)
+		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonModerate, time.Minute, 0, 0)
 	case trapType == 13: // Black needle, lethal
 		dmg := 40 + rand.Intn(30)
 		player.BodyPoints -= dmg
@@ -11056,7 +11369,7 @@ func (e *GameEngine) checkTrap(player *Player, ri *gameworld.RoomItem) []string 
 		}
 		msgs = append(msgs, fmt.Sprintf("A black needle strikes you, delivering a lethal toxin! [%d Damage]", dmg))
 		player.Poisoned = true
-		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonLethal, time.Duration(PoisonLethal)*time.Minute, 0)
+		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonLethal, time.Minute, 0, 0)
 	case trapType >= 1000: // Glyph traps (spell-based)
 		spellDmg := 20 + rand.Intn(40)
 		player.BodyPoints -= spellDmg
@@ -11094,11 +11407,11 @@ func (e *GameEngine) checkInventoryTrap(player *Player, ii *InventoryItem) []str
 	case trapType == 1: // Needle, minor poison
 		msgs = append(msgs, "A needle springs out and pricks your finger!")
 		player.Poisoned = true
-		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonMinor, time.Duration(PoisonMinor)*time.Minute, 0)
+		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonMinor, time.Minute, 0, 0)
 	case trapType == 2: // Gas, minor poison
 		msgs = append(msgs, "A cloud of noxious gas billows out!")
 		player.Poisoned = true
-		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonNerveGas, time.Duration(PoisonNerveGas)*time.Minute, 0)
+		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonNerveGas, time.Minute, 0, 0)
 	case trapType == 3: // Acid
 		dmg := 10 + rand.Intn(15)
 		player.BodyPoints -= dmg
@@ -11116,11 +11429,11 @@ func (e *GameEngine) checkInventoryTrap(player *Player, ii *InventoryItem) []str
 	case trapType == 5: // Needle, moderate poison
 		msgs = append(msgs, "A poison-coated needle jabs into your hand!")
 		player.Poisoned = true
-		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonModerate, time.Duration(PoisonModerate)*time.Minute, 0)
+		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonModerate, time.Minute, 0, 0)
 	case trapType == 7: // Needle, major poison
 		msgs = append(msgs, "A large needle drives deep into your finger, delivering a potent venom!")
 		player.Poisoned = true
-		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonMajor, time.Duration(PoisonMajor)*time.Minute, 0)
+		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonMajor, time.Minute, 0, 0)
 	case trapType == 8: // Explosive
 		dmg := 30 + rand.Intn(30)
 		player.BodyPoints -= dmg
@@ -11138,7 +11451,7 @@ func (e *GameEngine) checkInventoryTrap(player *Player, ii *InventoryItem) []str
 	case trapType == 12: // Gas, moderate poison
 		msgs = append(msgs, "A thick cloud of poisonous gas engulfs you!")
 		player.Poisoned = true
-		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonModerate, time.Duration(PoisonModerate)*time.Minute, 0)
+		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonModerate, time.Minute, 0, 0)
 	case trapType == 13: // Black needle, lethal
 		dmg := 40 + rand.Intn(30)
 		player.BodyPoints -= dmg
@@ -11147,7 +11460,7 @@ func (e *GameEngine) checkInventoryTrap(player *Player, ii *InventoryItem) []str
 		}
 		msgs = append(msgs, fmt.Sprintf("A black needle strikes you, delivering a lethal toxin! [%d Damage]", dmg))
 		player.Poisoned = true
-		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonLethal, time.Duration(PoisonLethal)*time.Minute, 0)
+		player.ApplyStatEffect(trapType, EffectSourcePoison, StatBodyPoint, PoisonLethal, time.Minute, 0, 0)
 	case trapType >= 1000: // Glyph traps (spell-based)
 		spellDmg := 20 + rand.Intn(40)
 		player.BodyPoints -= spellDmg
@@ -14359,6 +14672,79 @@ func (e *GameEngine) doCant(player *Player, args []string) *CommandResult {
 		CantSender:    player.FirstName,
 	}
 }
+func (e *GameEngine) doPoint(ctx context.Context, player *Player, args []string) *CommandResult {
+
+	if len(args) > 0 {
+		for i := range player.ActiveStatEffects {
+			effect := &player.ActiveStatEffects[i]
+
+			if effect.Stat != RideTheLightning ||
+				effect.Absorbed <= 0 {
+				continue
+			}
+
+			if !effect.Permanent &&
+				!effect.ExpiresAt.After(time.Now()) {
+				continue
+			}
+
+			targetName := strings.Join(args, " ")
+			inst, def := e.findMonsterInRoom(player, targetName)
+
+			var target *Player
+
+			if inst == nil || def == nil {
+				target = e.findPlayerInRoom(player, targetName)
+
+				if target == nil {
+					break
+				}
+			}
+
+			spell := FindSpellByID(532)
+			if spell == nil {
+				break
+			}
+
+			// Create a temporary damage spell.
+			discharge := *spell
+			discharge.Effect = "damage"
+			discharge.DmgType = "electric"
+			discharge.DmgMin = effect.Absorbed
+			discharge.DmgMax = effect.Absorbed
+			discharge.StatusMsg = "{caster} [point,points] at {target}, releasing a brilliant arc of lightning!"
+
+			// Consume the stored energy, not the spell.
+			effect.Absorbed = 0
+			player.Hidden = false
+
+			if target != nil {
+				return e.castDamageSpellOnPlayer(
+					player,
+					target,
+					&discharge,
+					false,
+				)
+			}
+
+			return e.castDamageSpell(
+				player,
+				&discharge,
+				args,
+				false,
+				inst.ID,
+			)
+		}
+
+		return e.doItemInteraction(ctx, player, "POINT", args)
+	}
+
+	if result := e.doRoomScriptVerb(ctx, player, "POINT"); result != nil {
+		return result
+	}
+
+	return e.processEmote(player, "POINT", args)
+}
 
 func (e *GameEngine) doRead(player *Player, args []string) *CommandResult {
 	if len(args) == 0 {
@@ -15652,65 +16038,182 @@ func (e *GameEngine) itemMagicPower(def *gameworld.ItemDef, ri *gameworld.RoomIt
 }
 
 // doLoadWeapon handles NOCK/LOAD <weapon> WITH <ammo>.
-// Bows/crossbows need to be loaded with arrows/bolts before firing.
 func (e *GameEngine) doLoadWeapon(ctx context.Context, player *Player, args []string) *CommandResult {
 	if len(args) == 0 {
-		return &CommandResult{Messages: []string{"Load what? Usage: NOCK <weapon> WITH <ammo>"}}
+		return &CommandResult{
+			Messages: []string{
+				"Load what? Usage: NOCK <weapon> WITH <ammo>",
+			},
+		}
 	}
+
 	raw := strings.ToLower(strings.Join(args, " "))
 	weaponTarget, ammoTarget := parseWithClause(raw)
+
 	if ammoTarget == "" {
-		return &CommandResult{Messages: []string{"Load with what? Usage: NOCK <weapon> WITH <ammo>"}}
+		return &CommandResult{
+			Messages: []string{
+				"Load with what? Usage: NOCK <weapon> WITH <ammo>",
+			},
+		}
 	}
 
-	// Find the weapon (must be wielded or in inventory)
 	if player.Wielded == nil {
-		return &CommandResult{Messages: []string{"You aren't wielding a ranged weapon."}}
+		return &CommandResult{
+			Messages: []string{"You aren't wielding a ranged weapon."},
+		}
 	}
+
 	weaponDef := e.items[player.Wielded.Archetype]
-	if weaponDef == nil || (weaponDef.Type != "BOW_WEAPON" && weaponDef.Type != "HANDGUN" && weaponDef.Type != "RIFLE") {
-		return &CommandResult{Messages: []string{"You aren't wielding a ranged weapon."}}
+
+	if weaponDef == nil ||
+		(weaponDef.Type != "BOW_WEAPON" &&
+			weaponDef.Type != "HANDGUN" &&
+			weaponDef.Type != "RIFLE") {
+
+		return &CommandResult{
+			Messages: []string{"You aren't wielding a ranged weapon."},
+		}
 	}
+
 	wepName := e.getItemNounName(weaponDef)
-	if !strings.HasPrefix(strings.ToLower(wepName), weaponTarget) && weaponTarget != "bow" && weaponTarget != "crossbow" && weaponTarget != "gun" {
-		return &CommandResult{Messages: []string{"You aren't wielding that weapon."}}
+
+	if !strings.HasPrefix(strings.ToLower(wepName), weaponTarget) &&
+		weaponTarget != "bow" &&
+		weaponTarget != "crossbow" &&
+		weaponTarget != "gun" {
+
+		return &CommandResult{
+			Messages: []string{"You aren't wielding that weapon."},
+		}
 	}
 
-	// Check if already loaded
 	if player.Wielded.Val3 > 0 {
-		return &CommandResult{Messages: []string{fmt.Sprintf("Your %s is already loaded.", wepName)}}
+		return &CommandResult{
+			Messages: []string{
+				fmt.Sprintf("Your %s is already loaded.", wepName),
+			},
+		}
 	}
 
-	// Find ammo in inventory (must match Parameter2 ammo type on weapon)
-	ammoType := weaponDef.Parameter2 // what ammo this weapon takes
+	ammoType := weaponDef.Parameter2
+	incompatibleAmmo := false
+
 	for i, ii := range player.Inventory {
 		ammoDef := e.items[ii.Archetype]
-		if ammoDef == nil {
+
+		if ammoDef == nil || ammoDef.Type != "AMMO" {
 			continue
 		}
-		ammoName := e.getItemNounName(ammoDef)
-		if !strings.HasPrefix(strings.ToLower(ammoName), ammoTarget) {
+
+		ammoName := strings.ToLower(e.getItemNounName(ammoDef))
+		ammoAdj := strings.ToLower(e.getAdjName(ii.Adj1))
+
+		fullAmmoName := strings.TrimSpace(ammoAdj + " " + ammoName)
+
+		// Match either "arrow" or "teak arrow".
+		if !strings.HasPrefix(ammoName, ammoTarget) &&
+			!strings.HasPrefix(fullAmmoName, ammoTarget) {
 			continue
 		}
-		// Check ammo type match
+
+		// Check ammunition compatibility.
 		if ammoType > 0 && ii.Archetype != ammoType {
-			return &CommandResult{Messages: []string{fmt.Sprintf("You can't load your %s with that.", wepName)}}
+			incompatibleAmmo = true
+			continue
 		}
-		// Load the weapon: set Val3 > 0 to indicate loaded
+
+		// Initialize older ammunition instances.
+		quantity := ii.Val2
+
+		if quantity <= 0 {
+			quantity = ammoDef.Parameter2
+
+			if quantity < 1 {
+				quantity = 1
+			}
+		}
+
+		// Load one projectile.
 		player.Wielded.Val3 = ii.Archetype
-		// Remove one ammo from inventory (or reduce bundle count)
-		player.Inventory = append(player.Inventory[:i], player.Inventory[i+1:]...)
+
+		// Consume one projectile from the bundle.
+		quantity--
+
+		if quantity <= 0 {
+			player.Inventory = append(
+				player.Inventory[:i],
+				player.Inventory[i+1:]...,
+			)
+		} else {
+			player.Inventory[i].Val2 = quantity
+		}
+
+		// Singular ammunition name.
+		switch ammoName {
+		case "arrows":
+			ammoName = "arrow"
+		case "bolts":
+			ammoName = "bolt"
+		case "bullets":
+			ammoName = "bullet"
+		case "darts":
+			ammoName = "dart"
+		}
+
+		ammoDisplayName := strings.TrimSpace(
+			ammoAdj + " " + ammoName,
+		)
+
+		ammoArticle := "a"
+
+		if ammoDisplayName != "" &&
+			strings.ContainsRune("aeiou", rune(ammoDisplayName[0])) {
+			ammoArticle = "an"
+		}
+
+		wepAdj := e.getAdjName(player.Wielded.Adj1)
+
+		wepDisplayName := strings.TrimSpace(
+			wepAdj + " " + wepName,
+		)
+
 		e.SavePlayer(ctx, player)
 
-		ammoDisplayName := e.formatItemName(ammoDef, ii.Adj1, ii.Adj2, ii.Adj3)
-		wepDisplayName := e.formatItemName(weaponDef, player.Wielded.Adj1, player.Wielded.Adj2, player.Wielded.Adj3)
 		return &CommandResult{
-			Messages:      []string{fmt.Sprintf("You load your %s with %s.", wepDisplayName, ammoDisplayName)},
-			RoomBroadcast: []string{fmt.Sprintf("%s loads %s %s.", e.playerDisplayName(player), player.Possessive(), wepDisplayName)},
+			Messages: []string{
+				fmt.Sprintf(
+					"You load your %s with %s %s.",
+					wepDisplayName,
+					ammoArticle,
+					ammoDisplayName,
+				),
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf(
+					"%s loads %s %s.",
+					e.playerDisplayName(player),
+					player.Possessive(),
+					wepDisplayName,
+				),
+			},
+			PlayerState: player,
 		}
 	}
 
-	return &CommandResult{Messages: []string{fmt.Sprintf("You don't have any '%s' to load.", ammoTarget)}}
+	if incompatibleAmmo {
+		return &CommandResult{
+			Messages: []string{
+				fmt.Sprintf("You can't load your %s with that.", wepName),
+			},
+		}
+	}
+
+	return &CommandResult{
+		Messages: []string{
+			fmt.Sprintf("You don't have any '%s' to load.", ammoTarget),
+		},
+	}
 }
 
 // GenerateAPIKey creates a new API key for a character. Returns the raw key (shown once).
@@ -16078,6 +16581,19 @@ func playerBPSpent(player *Player) int {
 
 	// Skills.
 	for skillID, rank := range player.Skills {
+
+		// Albescent claws temporarily raise Edged Weapons to rank 10.
+		// INTNUM96 stores the player's original trained rank.
+		if skillID == 13 {
+			savedRank := player.IntNums[96]
+
+			if savedRank == 999 {
+				rank = 0
+			} else if savedRank > 0 {
+				rank = savedRank
+			}
+		}
+
 		for r := 0; r < rank; r++ {
 			total += skillBPCost(skillID, r)
 		}

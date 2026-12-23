@@ -14,25 +14,28 @@ import (
 
 // SpellDef defines a spell in the game.
 type SpellDef struct {
-	ID         int
-	Name       string
-	School     string
-	Level      int
-	ManaCost   int
-	CastTime   int    // seconds
-	Effect     string // "damage", "heal", "defense", "buff", "utility"
-	DmgMin     int
-	DmgMax     int
-	HealMin    int
-	HealMax    int
-	DefBonus   int
-	DmgType    string        // "heat", "cold", "electric", "crushing", ""
-	Duration   time.Duration // seconds; 0 = instant/permanent
-	Family     string        // "", "agility", "strength", "armor", etc.
-	Ticks      int           `bson:"ticks,omitempty" json:"ticks,omitempty"` // number of ticks for periodic effects
-	MaxTargets int
-	Trait      string
-	Component  string
+	ID          int
+	Name        string
+	School      string
+	Level       int
+	ManaCost    int
+	CastTime    int    // seconds
+	Effect      string // "damage", "heal", "defense", "buff", "utility"
+	DmgMin      int
+	DmgMax      int
+	HealMin     int
+	HealMax     int
+	DefBonus    int
+	DmgType     string        // "heat", "cold", "electric", "crushing", ""
+	Duration    time.Duration // seconds; 0 = instant/permanent
+	MaxDuration time.Duration //how long we can 'stack' spells  not everything can be stacked
+	Family      string        // "", "agility", "strength", "armor", etc.
+	Ticks       int           // number of ticks for periodic effects
+	TickSpeed   time.Duration //if used it adds how many seconds between each tick of the effect.  Otherwise it uses duration and removes a tick each time.
+	MaxTargets  int
+	Trait       string
+	Component   string
+	Effects     map[StatID]time.Duration //going to move effects to the definition of the spell, so that we can have a single source of truth for what effects a spell has and how long they last
 
 	StatusType StatID
 	StatusMsg  string
@@ -48,13 +51,13 @@ func init() {
 		{ID: 101, Name: "Force Blade", School: "Conjuration", Level: 3, ManaCost: 5, CastTime: 3, Effect: "damage", DmgMin: 5, DmgMax: 18, DmgType: "force", StatusMsg: "{caster} [unleash,unleashes] a powerful blast of air from [your,their] hand, striking {target} with incredible force!"},
 		{ID: 102, Name: "Mystic Armor", School: "Conjuration", Level: 5, ManaCost: 8, CastTime: 3, Effect: "defense", DefBonus: 20, Duration: 30 * time.Minute, Family: "armor", StatusType: DefensiveBuff, StatusMsg: "A glowing outline of armor appears around {target}."},
 		{ID: 103, Name: "Lightning Bolt", School: "Conjuration", Level: 7, ManaCost: 10, CastTime: 3, Effect: "damage", DmgMin: 8, DmgMax: 30, DmgType: "electric", StatusMsg: "{caster} [hurl,hurls] a bolt of lightning at {target}!"},
-		{ID: 105, Name: "Globe of Protection", School: "Conjuration", Level: 15, ManaCost: 20, CastTime: 3, Effect: "defense", DefBonus: 50, Duration: 90 * time.Minute, Family: "armor", StatusType: DefensiveBuff, StatusMsg: "A brilliant prismatic globe encircles {target}."},
+		{ID: 105, Name: "Globe of Protection", School: "Conjuration", Level: 15, ManaCost: 20, CastTime: 3, Effect: "defense", DefBonus: 50, Duration: 90 * time.Minute, MaxDuration: 6 * time.Hour, Family: "armor", StatusType: DefensiveBuff, StatusMsg: "A brilliant prismatic globe encircles {target}."},
 		{ID: 106, Name: "Summon Fire Elemental", School: "Conjuration", Level: 12, ManaCost: 25, CastTime: 5, Effect: "summon", Component: "garnet"},
 		{ID: 107, Name: "Summon Air Elemental", School: "Conjuration", Level: 12, ManaCost: 25, CastTime: 5, Effect: "summon", Component: "opal"},
 		{ID: 108, Name: "Summon Water Elemental", School: "Conjuration", Level: 12, ManaCost: 25, CastTime: 5, Effect: "summon", Component: "aquamarine"},
 		{ID: 109, Name: "Summon Gargoyle", School: "Conjuration", Level: 16, ManaCost: 30, CastTime: 5, Effect: "summon", Component: "diamond"},
 		{ID: 112, Name: "Call Meteor", School: "Conjuration", Level: 20, ManaCost: 30, CastTime: 4, Effect: "damage", DmgMin: 25, DmgMax: 60, DmgType: "heat", StatusMsg: "{caster} [point,points] to the sky. A moment later, a meteor screeches from the heavens and hammers {target}!"},
-		{ID: 113, Name: "Light", School: "Conjuration", Level: 1, ManaCost: 2, CastTime: 2, Effect: "buff", Family: "light", Duration: 30 * time.Minute, StatusType: LightBuff, StatusMsg: "A soft light surrounds {target}."},
+		{ID: 113, Name: "Light", School: "Conjuration", Level: 1, ManaCost: 2, CastTime: 2, Effect: "buff", Family: "light", Duration: 30 * time.Minute, MaxDuration: 28 * time.Hour, StatusType: LightBuff, StatusMsg: "A soft light surrounds {target}."},
 		{ID: 114, Name: "Mystic Key", School: "Conjuration", Level: 2, ManaCost: 10, CastTime: 5, Effect: "utility"},
 		{ID: 115, Name: "Shockwave", School: "Conjuration", Level: 4, ManaCost: 6, CastTime: 3, Effect: "damage", DmgMin: 4, DmgMax: 15, DmgType: "crushing", StatusMsg: "{caster} [unleash,unleashes] a powerful surge of electricity that slams into {target}!"},
 		{ID: 116, Name: "Thunder Call", School: "Conjuration", Level: 21, ManaCost: 28, CastTime: 4, Effect: "damage", DmgMin: 20, DmgMax: 50, DmgType: "force", StatusMsg: "{caster} [beckon,beckons] to the sky. The storm clouds overhead shudder in response, and then a streak of lightning is unleashed from above that strikes {target} down amidst a peal of deafening thunder."},
@@ -68,15 +71,15 @@ func init() {
 		{ID: 124, Name: "Inferno Glyph", School: "Conjuration", Level: 20, ManaCost: 25, CastTime: 4, Effect: "damage", DmgMin: 20, DmgMax: 55, DmgType: "heat"},
 		{ID: 125, Name: "Thunder Glyph", School: "Conjuration", Level: 10, ManaCost: 15, CastTime: 3, Effect: "damage", DmgMin: 12, DmgMax: 30, DmgType: "electric"},
 		{ID: 126, Name: "Ice Glyph", School: "Conjuration", Level: 15, ManaCost: 20, CastTime: 3, Effect: "damage", DmgMin: 15, DmgMax: 40, DmgType: "cold"},
-		{ID: 127, Name: "Web", School: "Conjuration", Level: 10, ManaCost: 12, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, DefBonus: -25, StatusMsg: "Thick strands of sticky webbing covers {target}!", StatusType: RestrainedEffect},
+		{ID: 127, Name: "Web", School: "Conjuration", Family: "Retrained", Level: 10, ManaCost: 12, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, DefBonus: -25, StatusMsg: "Thick strands of sticky webbing covers {target}!", StatusType: RestrainedEffect},
 		{ID: 130, Name: "Mass Protection", School: "Conjuration", Level: 23, ManaCost: 30, CastTime: 4, Effect: "defense", DefBonus: 25, Duration: 45 * time.Minute, Family: "armor", StatusMsg: "A large white sphere of light encircles {target}."},
 		{ID: 131, Name: "Flaming Arrows", School: "Conjuration", Level: 18, ManaCost: 22, CastTime: 3, Effect: "damage", MaxTargets: 4, DmgMin: 15, DmgMax: 35, DmgType: "heat", StatusMsg: "{caster} [conjure,conjures] a flaming arrow and [send,sends] it streaking toward {target}!"},
 		{ID: 132, Name: "Chain Lightning", School: "Conjuration", Level: 23, ManaCost: 28, CastTime: 4, Effect: "damage", MaxTargets: 4, DmgMin: 20, DmgMax: 50, DmgType: "electric", StatusMsg: "A bolt of lightning jumps to {target}!"},
-		{ID: 133, Name: "Globe of Protection II", School: "Conjuration", Level: 30, ManaCost: 40, CastTime: 4, Effect: "defense", DefBonus: 100, Duration: 90 * time.Minute, Family: "armor", StatusMsg: "A brilliant prismatic globe encircles {target}."},
-		{ID: 134, Name: "Siryx's Terrible Tentacles", School: "Conjuration", Level: 25, ManaCost: 35, CastTime: 4, Effect: "damage", DmgMin: 20, DmgMax: 55, DmgType: "crushing"},
-		{ID: 135, Name: "Storm Blade", School: "Conjuration", Trait: "Storm_Blade", Level: 24, ManaCost: 30, CastTime: 3, Effect: "enchant", Duration: 2800 * time.Minute, Family: "enchant", StatusMsg: "Electrical energy crackles around %s for a moment and then subsides."},
-		{ID: 136, Name: "Inferno Blade", School: "Conjuration", Trait: "Inferno_Blade", Level: 19, ManaCost: 25, CastTime: 3, Effect: "enchant", Duration: 2800 * time.Minute, Family: "enchant", StatusMsg: "Infernal flames dance along the blade of %s for a moment and then fade."},
-		{ID: 137, Name: "Winter Blade", School: "Conjuration", Trait: "Winter_Blade", Level: 22, ManaCost: 28, CastTime: 3, Effect: "enchant", Duration: 2800 * time.Minute, Family: "enchant", StatusMsg: "A crystalline aura forms around %s for a moment and then dissipates."},
+		{ID: 133, Name: "Globe of Protection II", School: "Conjuration", Level: 30, ManaCost: 40, CastTime: 4, Effect: "defense", DefBonus: 100, Duration: 90 * time.Minute, MaxDuration: 10 * time.Hour, Family: "armor", StatusMsg: "A brilliant prismatic globe encircles {target}."},
+		{ID: 134, Name: "Siryx's Terrible Tentacles", Family: "Retrained", School: "Conjuration", Level: 25, ManaCost: 35, CastTime: 4, Effect: "damage", DmgMin: 20, DmgMax: 55, DmgType: "crushing"},
+		{ID: 135, Name: "Storm Blade", School: "Conjuration", Trait: "Storm_Blade", Level: 24, ManaCost: 30, CastTime: 3, Effect: "enchant", Duration: 8 * time.Hour, Family: "enchant", StatusMsg: "Electrical energy crackles around %s for a moment and then subsides."},
+		{ID: 136, Name: "Inferno Blade", School: "Conjuration", Trait: "Inferno_Blade", Level: 19, ManaCost: 25, CastTime: 3, Effect: "enchant", Duration: 48 * time.Hour, Family: "enchant", StatusMsg: "Infernal flames dance along the blade of %s for a moment and then fade."},
+		{ID: 137, Name: "Winter Blade", School: "Conjuration", Trait: "Winter_Blade", Level: 22, ManaCost: 28, CastTime: 3, Effect: "enchant", Duration: 48 * time.Hour, Family: "enchant", StatusMsg: "A crystalline aura forms around %s for a moment and then dissipates."},
 		{ID: 138, Name: "Energy Maelstrom", School: "Conjuration", Level: 31, ManaCost: 45, CastTime: 5, Effect: "damage", DmgMin: 30, DmgMax: 75, DmgType: "electric", StatusType: EnergyMaelstromEffect, StatusMsg: "A swirling vortex of black mists and crackling energy arises!"},
 		{ID: 141, Name: "Pyrotechnics", School: "Conjuration", Level: 17, ManaCost: 20, CastTime: 3, Effect: "damage", DmgMin: 12, DmgMax: 35, DmgType: "heat"},
 	}
@@ -87,23 +90,24 @@ func init() {
 		{ID: 202, Name: "Enchantment I", School: "Enchantment", Level: 4, ManaCost: 10, CastTime: 1, Effect: "enchant", Family: "enchant", Trait: "ENCHANTMENT_I", Duration: 21 * 24 * time.Hour, StatusMsg: "A soft glow surrounds %s and then sinks into it."},
 		{ID: 203, Name: "Enchantment II", School: "Enchantment", Level: 15, ManaCost: 20, CastTime: 1, Effect: "enchant", Family: "enchant", Component: "spider eye", Trait: "ENCHANTMENT_II", Duration: 14 * 24 * time.Hour, StatusMsg: "A brilliant blue glow envelops %s and appears to fuse into its very substance."},
 		{ID: 204, Name: "Enchantment III", School: "Enchantment", Level: 30, ManaCost: 30, CastTime: 1, Effect: "enchant", Family: "enchant", Component: "imp toe", Trait: "ENCHANTMENT_III", Duration: 7 * 24 * time.Hour, StatusMsg: "An intense violet glow envelops %s and sinks into its very substance."},
-		{ID: 207, Name: "Strength I", School: "Enchantment", Level: 4, ManaCost: 6, CastTime: 3, Effect: "buff", DefBonus: 10, Duration: 30 * time.Minute, Family: "strength", StatusType: StatStrength},
-		{ID: 208, Name: "Strength II", School: "Enchantment", Level: 8, ManaCost: 10, CastTime: 3, Effect: "buff", DefBonus: 20, Duration: 45 * time.Minute, Family: "strength", StatusType: StatStrength},
-		{ID: 209, Name: "Strength III", School: "Enchantment", Level: 16, ManaCost: 18, CastTime: 3, Effect: "buff", DefBonus: 30, Duration: 60 * time.Minute, Family: "strength", StatusType: StatStrength},
+		{ID: 207, Name: "Strength I", School: "Enchantment", Level: 4, ManaCost: 6, CastTime: 3, Effect: "buff", DefBonus: 10, Duration: 30 * time.Minute, MaxDuration: 28 * time.Hour, Family: "strength", StatusType: StatStrength},
+		{ID: 208, Name: "Strength II", School: "Enchantment", Level: 8, ManaCost: 10, CastTime: 3, Effect: "buff", DefBonus: 20, Duration: 45 * time.Minute, MaxDuration: 28 * time.Hour, Family: "strength", StatusType: StatStrength},
+		{ID: 209, Name: "Strength III", School: "Enchantment", Level: 16, ManaCost: 18, CastTime: 3, Effect: "buff", DefBonus: 30, Duration: 60 * time.Minute, MaxDuration: 28 * time.Hour, Family: "strength", StatusType: StatStrength},
 		{ID: 210, Name: "Haste", School: "Enchantment", Level: 5, ManaCost: 8, CastTime: 3, Effect: "buff", Duration: 4 * time.Minute, Family: "haste", StatusType: HasteBuff, StatusMsg: "{target} [begin,begins] moving with unnatural speed."},
 		{ID: 211, Name: "Slow", School: "Enchantment", Level: 5, ManaCost: 8, CastTime: 3, Effect: "debuff", Duration: 4 * time.Minute, Family: "slow", StatusType: SlowDebuff, StatusMsg: "{target} movements become sluggish."},
+		{ID: 213, Name: "Bend Space I", School: "Enchantment", Level: 17, ManaCost: 20, CastTime: 3, Effect: "utility"},
 		{ID: 216, Name: "Slumber I", School: "Enchantment", Level: 2, ManaCost: 4, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, Family: "slumber", StatusType: SleepEffect, StatusMsg: "{target} [fall,falls] into a deep slumber."},
 		{ID: 217, Name: "Slumber II", School: "Enchantment", Level: 6, ManaCost: 8, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, Family: "slumber", StatusType: SleepEffect, StatusMsg: "{target} [fall,falls] into a deep slumber."},
 		{ID: 218, Name: "Slumber III", School: "Enchantment", Level: 18, ManaCost: 20, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, Family: "slumber", StatusType: SleepEffect, StatusMsg: "{target} [fall,falls] into a deep slumber."},
 		{ID: 219, Name: "Silence", School: "Enchantment", Level: 7, ManaCost: 10, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, Family: "silence", StatusType: SilenceEffect, StatusMsg: "{target} [is,are] rendered silent."},
 		{ID: 220, Name: "Dancing Blade", School: "Enchantment", Level: 1, ManaCost: 3, CastTime: 3, Effect: "damage", DmgMin: 1, DmgMax: 8, DmgType: "slashing", StatusMsg: "An animated blade leaps from [your,{caster}'s] hand and slashes at {target} with expert skill!"},
 		{ID: 221, Name: "Dancing Sword", School: "Enchantment", Level: 6, ManaCost: 8, CastTime: 3, Effect: "damage", DmgMin: 1, DmgMax: 13, DmgType: "slashing", StatusMsg: "An animate sword leaps forth from [your,{caster}'s] hand and slashes at {target} with expert skill!"},
-		{ID: 224, Name: "Fly", School: "Enchantment", Level: 11, ManaCost: 15, CastTime: 3, Effect: "buff", Duration: 45 * time.Minute, StatusType: FlyBuff, StatusMsg: "{target} [feel,feels] lighter."},
+		{ID: 224, Name: "Fly", School: "Enchantment", Level: 11, ManaCost: 15, CastTime: 3, Effect: "buff", Duration: 45 * time.Minute, MaxDuration: 8 * time.Hour, StatusType: FlyBuff, StatusMsg: "{target} [feel,feels] lighter."},
 		{ID: 225, Name: "Invisibility", School: "Enchantment", Level: 14, ManaCost: 18, CastTime: 3, Effect: "buff", Duration: 35 * time.Minute, StatusType: InvisibilityEffect, StatusMsg: "{target} [fade,fades] from view."},
 		{ID: 228, Name: "Identify", School: "Enchantment", Level: 7, ManaCost: 5, CastTime: 3, Effect: "utility"},
-		{ID: 229, Name: "Wizard's Armor", School: "Enchantment", Level: 9, ManaCost: 12, CastTime: 3, Effect: "defense", Family: "armor", StatusType: WizardsArmorEffect, Duration: 45 * time.Minute, StatusMsg: "{target} [are,is] surrounded by a shimmering aura."},
-		{ID: 234, Name: "Spell Shield", School: "Enchantment", Level: 13, ManaCost: 15, CastTime: 3, Effect: "defense", Family: "armor", StatusType: MagicResistance, DefBonus: 25, Duration: 45 * time.Minute, StatusMsg: "An antimagical field emanates from {target}."},
-		{ID: 235, Name: "Cloak Mind", School: "Enchantment", Level: 22, ManaCost: 25, CastTime: 3, Effect: "defense", DefBonus: 25, Duration: 45 * time.Minute, StatusType: PsiResistance, StatusMsg: "A shimmering aura of mental protection surrounds {target}."},
+		{ID: 229, Name: "Wizard's Armor", School: "Enchantment", Level: 9, ManaCost: 12, CastTime: 3, Effect: "defense", Family: "armor", StatusType: WizardsArmorEffect, Duration: 45 * time.Minute, MaxDuration: 12 * time.Hour, StatusMsg: "{target} [are,is] surrounded by a shimmering aura."},
+		{ID: 234, Name: "Spell Shield", School: "Enchantment", Level: 13, ManaCost: 15, CastTime: 3, Effect: "defense", Family: "armor", StatusType: MagicResistance, DefBonus: 25, Duration: 45 * time.Minute, MaxDuration: 12 * time.Hour, StatusMsg: "An antimagical field emanates from {target}."},
+		{ID: 235, Name: "Cloak Mind", School: "Enchantment", Level: 22, ManaCost: 25, CastTime: 3, Effect: "defense", DefBonus: 25, Duration: 45 * time.Minute, MaxDuration: 12 * time.Hour, StatusType: PsiResistance, StatusMsg: "A shimmering aura of mental protection surrounds {target}."},
 	}
 	// Necromancy (301-356)
 	necro := []SpellDef{
@@ -116,7 +120,7 @@ func init() {
 		{ID: 316, Name: "Body Restoration I", School: "Necromancy", Level: 1, ManaCost: 1, CastTime: 3, Effect: "heal", HealMin: 5, HealMax: 15, StatusType: StatBodyPoint, StatusMsg: "A gentle pulse of restorative energy flows through {target}, mending wounds."},
 		{ID: 317, Name: "Body Restoration II", School: "Necromancy", Level: 5, ManaCost: 5, CastTime: 3, Effect: "heal", HealMin: 10, HealMax: 30, StatusType: StatBodyPoint, StatusMsg: "A powerful surge of restorative energy flows through {target}, knitting together damaged flesh."},
 		{ID: 318, Name: "Body Restoration III", School: "Necromancy", Level: 10, ManaCost: 10, CastTime: 3, Effect: "heal", HealMin: 20, HealMax: 50, StatusType: StatBodyPoint, StatusMsg: "A tremendous wave of life energy courses through {target}, regenerating flesh and bone!"}, {ID: 323, Name: "Spectral Fist", School: "Necromancy", Level: 3, ManaCost: 5, CastTime: 3, Effect: "damage", DmgMin: 4, DmgMax: 14, DmgType: "crushing"},
-		{ID: 326, Name: "Spectral Shield", School: "Necromancy", Level: 9, ManaCost: 9, CastTime: 3, Effect: "armor", DefBonus: 20, StatusType: DefensiveBuff, StatusMsg: "A ghostly shield hovers before {target}."},
+		{ID: 326, Name: "Spectral Shield", School: "Necromancy", Level: 9, ManaCost: 9, CastTime: 3, Effect: "armor", Duration: 45 * time.Minute, MaxDuration: 12 * time.Hour, DefBonus: 20, StatusType: DefensiveBuff, StatusMsg: "A ghostly shield hovers before {target}."},
 		{ID: 334, Name: "Invigoration I", School: "Necromancy", Level: 2, ManaCost: 4, CastTime: 3, Effect: "heal", HealMin: 3, HealMax: 10, StatusType: StatFatigue},
 		{ID: 335, Name: "Invigoration II", School: "Necromancy", Level: 9, ManaCost: 10, CastTime: 3, Effect: "heal", HealMin: 8, HealMax: 25, StatusType: StatFatigue},
 		// Invigoration III isnt here i dont think it exists in the game
@@ -128,14 +132,16 @@ func init() {
 		{ID: 343, Name: "Regeneration", School: "Necromancy", Level: 27, ManaCost: 27, CastTime: 3, Effect: "buff", Duration: 5 * time.Second, Ticks: 6, StatusType: RegenerationEffect, StatusMsg: "{target} [begin,begins] to heal rapidly."},
 		{ID: 345, Name: "Spectral Sword", School: "Necromancy", Level: 7, ManaCost: 10, CastTime: 3, Effect: "damage", DmgMin: 6, DmgMax: 22, DmgType: "slashing", StatusMsg: "A ghostly sword materializes before {caster} and slashes at {target}."},
 		{ID: 347, Name: "Divine Blessing", School: "Necromancy", Level: 10, ManaCost: 12, DefBonus: 3, CastTime: 3, Effect: "buff", Duration: 60 * time.Minute, Family: "weapon_skill", StatusType: WeaponSkillBuff, StatusMsg: "{target} [feel,feels] divinely guided in the art of combat."},
-		{ID: 354, Name: "Rorin's Fire", School: "Necromancy", Level: 17, ManaCost: 22, CastTime: 3, Effect: "damage", DmgMin: 15, DmgMax: 40, DmgType: "heat"},
+		// TODO: Scale Rorin's Fire damage by religious rank and target alignment.
+		// Implement religion-specific spell acquisition and monster-specific immunity.
+		{ID: 354, Name: "Rorin's Fire", School: "Necromancy", Level: 17, ManaCost: 22, CastTime: 3, Effect: "damage", DmgMin: 15, DmgMax: 40, DmgType: "heat", StatusMsg: "A wave of red and orange flames erupts from {caster}'s hand and encircles {target}, hissing and constricting like a snake!"},
 		{ID: 355, Name: "Summon Greater Wight", School: "Necromancy", Level: 17, ManaCost: 35, CastTime: 5, Effect: "summon", Component: "wight dust"},
 	}
 	// General (400-415)
 	gen := []SpellDef{
 		{ID: 400, Name: "Detect Magic", School: "General", Level: 1, ManaCost: 2, CastTime: 2, Effect: "utility"},
 		{ID: 401, Name: "Dispel Lesser Magic", School: "General", Level: 5, ManaCost: 8, CastTime: 3, Effect: "utility"},
-		{ID: 403, Name: "Mindlink", School: "General", Level: 9, ManaCost: 12, CastTime: 3, Effect: "buff", Family: "mind", Duration: 90 * time.Minute},
+		{ID: 403, Name: "Mindlink", School: "General", Level: 9, ManaCost: 12, CastTime: 3, Effect: "buff", Family: "mind", Duration: 90 * time.Minute, MaxDuration: 21 * time.Hour},
 		{ID: 405, Name: "See Hidden", School: "General", Level: 3, ManaCost: 5, CastTime: 3, Effect: "utility"},
 		{ID: 406, Name: "Dispel Invisibility", School: "General", Level: 8, ManaCost: 10, CastTime: 3, Effect: "utility"},
 		{ID: 407, Name: "Analyze Ore", School: "General", Level: 3, ManaCost: 4, CastTime: 3, Effect: "utility"},
@@ -144,25 +150,37 @@ func init() {
 	}
 	// Druidic (500-538)
 	druid := []SpellDef{
-		{ID: 500, Name: "Plant Snare", School: "Druidic", Level: 4, ManaCost: 6, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, DefBonus: -25, StatusMsg: "Plant tendrils shoot up from the ground and ensnare {target}!", StatusType: RestrainedEffect},
+		{ID: 500, Name: "Plant Snare", School: "Druidic", Family: "Retrained", Level: 4, ManaCost: 6, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, DefBonus: -25, StatusMsg: "Plant tendrils shoot up from the ground and ensnare {target}!", StatusType: RestrainedEffect},
+		{ID: 501, Name: "Call Storm", School: "Druidic", Level: 23, ManaCost: 30, CastTime: 5, Effect: "utility"},
+		{ID: 502, Name: "Disperse Storm", School: "Druidic", Level: 19, ManaCost: 25, CastTime: 5, Effect: "utility"},
 		{ID: 503, Name: "Call Lightning", School: "Druidic", Level: 17, ManaCost: 28, CastTime: 4, Effect: "damage", DmgMin: 20, DmgMax: 50, DmgType: "electric", StatusMsg: "{caster} [beckon,beckons] to the sky. The storm clouds overhead shudder in response, and then a streak of lightning is unleashed from above that strikes {target} down amidst a peal of deafening thunder."},
 		{ID: 504, Name: "Call Animal", School: "Druidic", Level: 1, ManaCost: 5, CastTime: 5, Effect: "summon"},
 		{ID: 505, Name: "Freedom", School: "Druidic", Level: 9, ManaCost: 12, CastTime: 3, Effect: "utility"},
-		{ID: 506, Name: "Resist Weather", School: "Druidic", Level: 3, ManaCost: 6, CastTime: 3, Effect: "buff", Duration: 45 * time.Minute, Family: "weather", StatusType: ResistWeatherEffect, StatusMsg: "Wind circles {target} in a sudden spiral, carrying the scent of earth and rain before fading into stillness."},
+		{ID: 506, Name: "Resist Weather", School: "Druidic", Level: 3, ManaCost: 6, CastTime: 3, Effect: "buff", Duration: 45 * time.Minute, MaxDuration: 21 * time.Hour, Family: "weather", StatusType: ResistWeatherEffect, StatusMsg: "Wind circles {target} in a sudden spiral, carrying the scent of earth and rain before fading into stillness."},
 		{ID: 507, Name: "Heat Shield", School: "Druidic", Level: 7, ManaCost: 10, CastTime: 3, Effect: "buff", DefBonus: 50, Duration: 45 * time.Minute, Family: "shield buff", StatusType: ColdResistance, StatusMsg: "A translucent blue sphere surrounds {target}."},
 		{ID: 508, Name: "Cold Shield", School: "Druidic", Level: 6, ManaCost: 8, CastTime: 3, Effect: "buff", DefBonus: 50, Duration: 45 * time.Minute, Family: "shield buff", StatusType: HeatResistance, StatusMsg: "A translucent red sphere surrounds {target}."},
-		{ID: 511, Name: "Carapace", School: "Druidic", Level: 8, ManaCost: 10, CastTime: 3, Effect: "defense", Family: "armor", DefBonus: 20, Duration: 45 * time.Minute, StatusType: DefensiveBuff, StatusMsg: "A thick, hardened carapace forms over {target}, providing a protective layer of natural armor."},
+		{ID: 509, Name: "Repel Plants", School: "Druidic", Level: 10, ManaCost: 12, CastTime: 3, Effect: "buff", Duration: 45 * time.Minute, MaxDuration: 21 * time.Hour, Family: "repel", StatusType: RepelPlantsEffect, StatusMsg: "A faint green aura surrounds {target}."},
+		{ID: 510, Name: "Repel Plants and Webs", School: "Druidic", Level: 18, ManaCost: 20, CastTime: 3, Effect: "buff", Duration: 45 * time.Minute, MaxDuration: 21 * time.Hour, Family: "repel", StatusType: RepelPlantsAndWebsEffect, StatusMsg: "A shimmering green aura surrounds {target}."},
+		{ID: 511, Name: "Carapace", School: "Druidic", Level: 8, ManaCost: 10, CastTime: 3, Effect: "defense", Family: "armor", DefBonus: 20, Duration: 45 * time.Minute, MaxDuration: 21 * time.Hour, StatusType: DefensiveBuff, StatusMsg: "A thick, hardened carapace forms over {target}, providing a protective layer of natural armor."},
 		{ID: 512, Name: "True Aim", School: "Druidic", Level: 15, ManaCost: 15, CastTime: 3, Effect: "buff", Duration: 10 * time.Second, Family: "weapon_skill", StatusType: MissileSkillBuff, DefBonus: 20, StatusMsg: "{target} [feel,feels] a sudden clarity of vision and precision of aim."},
-		{ID: 513, Name: "Agility I", School: "Druidic", Level: 4, ManaCost: 6, CastTime: 3, Effect: "buff", DefBonus: 10, Duration: 30 * time.Minute, Family: "agility", StatusType: StatAgility},
-		{ID: 514, Name: "Agility II", School: "Druidic", Level: 11, ManaCost: 12, CastTime: 3, Effect: "buff", DefBonus: 20, Duration: 45 * time.Minute, Family: "agility", StatusType: StatAgility},
-		{ID: 515, Name: "Agility III", School: "Druidic", Level: 16, ManaCost: 20, CastTime: 3, Effect: "buff", DefBonus: 30, Duration: 60 * time.Minute, Family: "agility", StatusType: StatAgility},
+		{ID: 513, Name: "Agility I", School: "Druidic", Level: 4, ManaCost: 6, CastTime: 3, Effect: "buff", DefBonus: 10, Duration: 30 * time.Minute, MaxDuration: 21 * time.Hour, Family: "agility", StatusType: StatAgility},
+		{ID: 514, Name: "Agility II", School: "Druidic", Level: 11, ManaCost: 12, CastTime: 3, Effect: "buff", DefBonus: 20, Duration: 45 * time.Minute, MaxDuration: 21 * time.Hour, Family: "agility", StatusType: StatAgility},
+		{ID: 515, Name: "Agility III", School: "Druidic", Level: 16, ManaCost: 20, CastTime: 3, Effect: "buff", DefBonus: 30, Duration: 60 * time.Minute, MaxDuration: 21 * time.Hour, Family: "agility", StatusType: StatAgility},
+		{ID: 516, Name: "Wall of Thorns", School: "Druidic", Level: 14, ManaCost: 20, CastTime: 3, Effect: "utility", Duration: 2 * time.Minute, DmgMin: 5, DmgMax: 15, DmgType: "piercing", StatusMsg: "{caster} [gesture,gestures], and a wall of thick, thorny vines erupts from the ground!"},
 		{ID: 517, Name: "Sticks to Snake", School: "Druidic", Level: 5, ManaCost: 8, CastTime: 5, Effect: "summon", StatusMsg: "{caster} [call,calls] upon the power of nature to transform a stick into a snake!"},
-		{ID: 518, Name: "Claw Growth", School: "Druidic", Level: 2, ManaCost: 4, CastTime: 3, Effect: "buff", DefBonus: 4, Duration: 90 * time.Minute, Family: "clawgrowth", StatusType: ClawGrowth, StatusMsg: "The claws of the elder wolf manifest upon {target}!"},
-		{ID: 519, Name: "Sunray", School: "Druidic", Level: 13, ManaCost: 18, CastTime: 3, Effect: "damage", DmgMin: 12, DmgMax: 35, DmgType: "heat"},
-		{ID: 520, Name: "Night Vision", School: "Druidic", Level: 1, ManaCost: 2, CastTime: 2, Effect: "buff", Duration: 45 * time.Minute, Family: "nightvision", StatusType: NightVisionBuff, StatusMsg: "[Your,{caster}'s] eyes adjust to the darkness."},
-		{ID: 521, Name: "Camouflage", School: "Druidic", Level: 7, ManaCost: 8, CastTime: 3, Effect: "buff", DefBonus: 10, Duration: 45 * time.Minute, StatusMsg: "The colors and textures of the surrounding terrain ripple across {target}, blending them into the environment.", StatusType: StealthBuff},
+		{ID: 518, Name: "Claw Growth", School: "Druidic", Level: 2, ManaCost: 4, CastTime: 3, Effect: "buff", DefBonus: 4, Duration: 90 * time.Minute, MaxDuration: 21 * time.Hour, Family: "clawgrowth", StatusType: ClawGrowth, StatusMsg: "The claws of the elder wolf manifest upon {target}!"},
+		{ID: 519, Name: "Sunray", School: "Druidic", Level: 13, ManaCost: 18, CastTime: 3, Effect: "debuff", DefBonus: -20, Duration: 7 * time.Second, StatusType: StunnedEffect, StatusMsg: "A brilliant ray of golden sunlight bursts forth from {casterPossessive} hand, striking {target} with blinding intensity!"},
+		{ID: 520, Name: "Night Vision", School: "Druidic", Level: 1, ManaCost: 2, CastTime: 2, Effect: "buff", Duration: 45 * time.Minute, MaxDuration: 21 * time.Hour, Family: "nightvision", StatusType: NightVisionBuff, StatusMsg: "[Your,{caster}'s] eyes adjust to the darkness."},
+		{ID: 521, Name: "Camouflage", School: "Druidic", Level: 7, ManaCost: 8, CastTime: 3, Effect: "buff", DefBonus: 10, Duration: 45 * time.Minute, MaxDuration: 21 * time.Hour, StatusMsg: "The colors and textures of the surrounding terrain ripple across {target}, blending them into the environment.", StatusType: StealthBuff},
+		{ID: 522, Name: "Insect Swarm", School: "Druidic", Level: 25, ManaCost: 30, CastTime: 4, TickSpeed: 10 * time.Second, Effect: "debuff", Duration: 2 * time.Minute, Ticks: 12, DefBonus: -25, DmgMin: 5, DmgMax: 10, Family: "restraint", StatusType: RestrainedEffect, StatusMsg: "A swirling cloud of biting insects engulfs {target}!"},
 		{ID: 523, Name: "Earth Spike", School: "Druidic", Level: 5, ManaCost: 7, CastTime: 3, Effect: "damage", DmgMin: 5, DmgMax: 18, DmgType: "crushing", StatusMsg: "{caster} [gesture,gestures], and a jagged spike of earth erupts beneath {target}, impaling them!"},
-		{ID: 524, Name: "Earth Wave", School: "Druidic", Level: 12, ManaCost: 16, CastTime: 3, Effect: "damage", DmgMin: 10, DmgMax: 30, DmgType: "crushing", StatusMsg: "The ground shakes violently as a wave of earth crashes down on {target}!"},
+		{ID: 524, Name: "Earth Wave", School: "Druidic", Level: 12, ManaCost: 16, CastTime: 3, Effect: "debuff", Duration: 7 * time.Second, StatusType: StunnedEffect, DefBonus: -20, StatusMsg: "The ground shakes violently as a wave of earth crashes down on {target}!"},
+		{ID: 528, Name: "Free Action", School: "Druidic", Level: 20, ManaCost: 25, CastTime: 3, Effect: "buff", Family: "repel", Duration: 90 * time.Minute, MaxDuration: 21 * time.Hour, StatusType: FreeActionEffect, StatusMsg: "{target} [feel,feels] a newfound freedom of movement."},
+		{ID: 531, Name: "Tree Door", School: "Druidic", Level: 10, ManaCost: 15, CastTime: 3, Effect: "utility"},
+		{ID: 530, Name: "Spider Climb", School: "Druidic", Level: 8, ManaCost: 10, CastTime: 3, Effect: "buff", Duration: 45 * time.Minute, MaxDuration: 21 * time.Hour, DefBonus: 10, StatusType: ClimbEffect, StatusMsg: "{target} [feel,feels] a newfound affinity for climbing."},
+		{ID: 532, Name: "Ride the Lightning", School: "Druidic", Level: 34, ManaCost: 40, CastTime: 4, Effect: "buff", Duration: 45 * time.Minute, StatusType: RideTheLightning, StatusMsg: "A faint aura of crackling electrical energy surrounds {target}."},
+		{ID: 533, Name: "Commune with Nature", School: "Druidic", Level: 27, ManaCost: 30, CastTime: 5, Effect: "utility"},
+		{ID: 534, Name: "Claws of the Elder Wolf", School: "Druidic", Level: 21, ManaCost: 25, CastTime: 3, Effect: "buff", DefBonus: 8, Duration: 90 * time.Minute, MaxDuration: 21 * time.Hour, Family: "clawgrowth", StatusType: ElderWolfEffect, StatusMsg: "The claws of the elder wolf manifest upon {target}, shimmering with magical energy."},
 	}
 
 	spellRegistry = append(spellRegistry, conj...)
@@ -338,6 +356,17 @@ func (e *GameEngine) doPrepareSpell(player *Player, args []string) *CommandResul
 	if player.Unconscious {
 		return &CommandResult{Messages: []string{"You can't cast spells while unconscous."}}
 	}
+
+	/* not sure if we need this?  prep... but cast has expirey
+	if player.RoundTimeExpiry.After(time.Now()) {
+		remaining := int(time.Until(player.RoundTimeExpiry).Seconds()) + 1
+		return &CommandResult{
+			Messages: []string{
+				fmt.Sprintf("[Wait %d seconds...]", remaining),
+			},
+		}
+	}
+	*/
 	// Split:
 	// PREPARE <spell> WITH <component>
 	withIndex := -1
@@ -632,6 +661,15 @@ func (e *GameEngine) doCastSpell(ctx context.Context, player *Player, args []str
 			return &CommandResult{
 				Messages: []string{"You'll have to unwield to do that."},
 			}
+		}
+	}
+
+	if player.RoundTimeExpiry.After(time.Now()) {
+		remaining := int(time.Until(player.RoundTimeExpiry).Seconds()) + 1
+		return &CommandResult{
+			Messages: []string{
+				fmt.Sprintf("[Wait %d seconds...]", remaining),
+			},
 		}
 	}
 
@@ -1360,14 +1398,22 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 
 		duration := e.spellDuration(player, spell, spell.Duration)
 
+		if spell.TickSpeed > 0 {
+			duration = spell.TickSpeed
+		}
+
 		// Determine which monster immunity applies.
 		switch spell.StatusType {
 
 		case RestrainedEffect:
-			duration = durationByImmunity(
-				duration,
-				monsterImmunity(def, gameworld.ImmunityEnsnare),
-			)
+			if repelsRestraint(spell.ID, inst.HasStatEffect) {
+				duration = 0
+			} else {
+				duration = durationByImmunity(
+					duration,
+					monsterImmunity(def, gameworld.ImmunityEnsnare),
+				)
+			}
 
 		case FearEffect, SleepEffect:
 			duration = durationByImmunity(
@@ -1420,6 +1466,14 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 						),
 					},
 				}
+			}
+		}
+
+		if spell.StatusType == RestrainedEffect &&
+			inst.HasStatEffect(RestrainedEffect) {
+
+			return &CommandResult{
+				Messages: []string{"Nothing happens."},
 			}
 		}
 
@@ -1483,6 +1537,34 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 			)
 		}
 
+		// -----------------------------------------------------
+		// EARTH WAVE
+		// Stuns through the normal status effect and also
+		// knocks the monster to the ground.
+		// -----------------------------------------------------
+
+		if spell.ID == 524 {
+
+			if e.knockDownMonster(inst.ID) {
+
+				msg := fmt.Sprintf(
+					"%s%s is knocked to the ground!",
+					capArticle(article),
+					name,
+				)
+
+				result.Messages = append(
+					result.Messages,
+					msg,
+				)
+
+				result.RoomBroadcast = append(
+					result.RoomBroadcast,
+					msg,
+				)
+			}
+		}
+
 		// Fear causes an immediate flee.
 		if spell.StatusType == FearEffect {
 
@@ -1520,13 +1602,48 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 
 	if target != nil {
 
+		if spell.StatusType == RestrainedEffect &&
+			repelsRestraint(spell.ID, func(stat StatID) bool {
+				_, ok := target.HasStatEffect(stat)
+				return ok
+			}) {
+
+			msg := fmt.Sprintf(
+				"%s is unaffected.",
+				e.playerDisplayName(target),
+			)
+
+			if target == player {
+				msg = "You are unaffected."
+			}
+
+			return &CommandResult{
+				Messages: []string{msg},
+			}
+		}
+
+		if spell.StatusType == RestrainedEffect {
+			if _, ok := target.HasStatEffect(RestrainedEffect); ok {
+				return &CommandResult{
+					Messages: []string{"Nothing happens."},
+				}
+			}
+		}
+
+		duration := e.spellDuration(player, spell, spell.Duration)
+
+		if spell.TickSpeed > 0 {
+			duration = spell.TickSpeed
+		}
+
 		target.ApplyStatEffect(
 			spell.ID,
 			EffectSourceSpell,
 			spell.StatusType,
 			spell.DefBonus,
-			e.spellDuration(player, spell, spell.Duration),
+			duration,
 			spell.Ticks,
+			spell.MaxDuration,
 		)
 
 		result := &CommandResult{}
@@ -1593,12 +1710,98 @@ func (e *GameEngine) castDebuff(player *Player, spell *SpellDef, args []string, 
 			)
 		}
 
+		// -----------------------------------------------------
+		// EARTH WAVE
+		// Knock the player down unless already prone or flying.
+		// -----------------------------------------------------
+
+		if spell.ID == 524 &&
+			target.Position != 2 &&
+			target.Position != 4 {
+
+			target.Position = 2
+
+			msg := fmt.Sprintf(
+				"%s is knocked to the ground!",
+				targetDisplayName,
+			)
+
+			if target == player {
+
+				result.Messages = append(
+					result.Messages,
+					"You are knocked to the ground!",
+				)
+
+			} else {
+
+				result.Messages = append(
+					result.Messages,
+					msg,
+				)
+
+				if e.sendToPlayer != nil {
+					e.sendToPlayer(
+						target.FirstName,
+						[]string{
+							"You are knocked to the ground!",
+						},
+					)
+				}
+			}
+
+			result.RoomBroadcast = append(
+				result.RoomBroadcast,
+				msg,
+			)
+		}
+
 		return result
 	}
 
 	return &CommandResult{
 		Messages: []string{"You don't see that here."},
 	}
+}
+
+func repelsRestraint(spellID int, hasEffect func(StatID) bool) bool {
+	switch spellID {
+	case 500: // Plant Snare
+		return hasEffect(RepelPlantsEffect) ||
+			hasEffect(RepelPlantsAndWebsEffect)
+
+	case 127: // Web
+		return hasEffect(RepelPlantsAndWebsEffect)
+	}
+
+	return false
+}
+
+func (e *GameEngine) knockDownMonster(monsterID int) bool {
+	if e.monsterMgr == nil {
+		return false
+	}
+
+	e.monsterMgr.mu.Lock()
+	defer e.monsterMgr.mu.Unlock()
+
+	for i := range e.monsterMgr.instances {
+		inst := &e.monsterMgr.instances[i]
+
+		if inst.ID != monsterID || !inst.Alive {
+			continue
+		}
+
+		// Already prone or flying.
+		if inst.Position == 2 || inst.Position == 4 {
+			return false
+		}
+
+		inst.Position = 2
+		return true
+	}
+
+	return false
 }
 
 func (e *GameEngine) castEnchant(player *Player, spell *SpellDef, args []string, showCastMessage bool) *CommandResult {
@@ -1925,8 +2128,16 @@ func formatStatusMsg(msg, caster, target string, playerView bool) string {
 		return strings.TrimSpace(parts[1])
 	})
 
+	// Determine the caster's possessive form.
+	casterPossessive := caster + "'s"
+
+	if strings.EqualFold(caster, "you") {
+		casterPossessive = "your"
+	}
+
 	msg = strings.NewReplacer(
 		"{caster}", caster,
+		"{casterPossessive}", casterPossessive,
 		"{target}", target,
 	).Replace(msg)
 
@@ -2113,6 +2324,7 @@ func (e *GameEngine) castStatusSpell(player *Player, spell *SpellDef, args []str
 		spell.DefBonus,
 		duration,
 		spell.Ticks,
+		spell.MaxDuration,
 	)
 
 	//mass protect gets all the joined players
@@ -3032,22 +3244,26 @@ func (e *GameEngine) castDamageSpellOnPlayer(caster *Player, target *Player, spe
 	))
 
 	// ------------------------------------------------------------
-	// SPECTACULAR SUCCESS: STUN AND KNOCKDOWN
+	// STUN AND KNOCKDOWN
 	// ------------------------------------------------------------
 
-	if spectacular &&
-		caster != target &&
+	if caster != target &&
 		dmg > 0 &&
 		target.BodyPoints > 0 &&
 		!target.Dead &&
 		!target.Unconscious {
 
-		effectRoll := rand.Intn(100)
+		stunned := false
+		knockedDown := false
 
-		stunned := effectRoll < 60 ||
-			(effectRoll >= 65 && effectRoll < 70)
+		if spectacular {
+			effectRoll := rand.Intn(100)
 
-		knockedDown := effectRoll >= 60 && effectRoll < 70
+			stunned = effectRoll < 60 ||
+				(effectRoll >= 65 && effectRoll < 70)
+
+			knockedDown = effectRoll >= 60 && effectRoll < 70
+		}
 
 		if stunned && !target.Stunned {
 			target.Stunned = true
@@ -3058,6 +3274,7 @@ func (e *GameEngine) castDamageSpellOnPlayer(caster *Player, target *Player, spe
 				StunnedEffect,
 				-20,
 				10*time.Second,
+				0,
 				0,
 			)
 
@@ -3107,6 +3324,7 @@ func (e *GameEngine) castDamageSpellOnPlayer(caster *Player, target *Player, spe
 			UnconsciousEffect,
 			0,
 			12*time.Second,
+			0,
 			0,
 		)
 
@@ -3448,6 +3666,7 @@ func (e *GameEngine) castBuffSpell(player *Player, spell *SpellDef, args []strin
 			spell.DefBonus,
 			buffDuration,
 			spell.Ticks,
+			spell.MaxDuration,
 		)
 
 		result := &CommandResult{}
@@ -3524,6 +3743,7 @@ func (e *GameEngine) castDefenseSpell(player *Player, spell *SpellDef, args []st
 		spell.DefBonus,
 		buffDuration,
 		spell.Ticks,
+		spell.MaxDuration,
 	)
 
 	return &CommandResult{
@@ -3574,6 +3794,7 @@ func (e *GameEngine) applyMassProtection(player *Player, spell *SpellDef, durati
 			20,
 			duration,
 			spell.Ticks,
+			spell.MaxDuration,
 		)
 
 		if e.sendToPlayer != nil {
@@ -3722,6 +3943,51 @@ func (e *GameEngine) castUtilitySpell(ctx context.Context, player *Player, spell
 
 	switch spell.ID {
 
+	case 213, 531: // Bend Space I / Tree Door
+		if spell.ID == 531 && !e.roomHasNoun(player.RoomNumber, "tree", "trees") {
+			return &CommandResult{Messages: []string{
+				"There is no suitable tree here.",
+			}}
+		}
+
+		return e.castTeleportSpell(ctx, player, spell, args)
+
+	case 516: // Wall of Thorns
+
+		if _, exists := e.getRoomEffect(player.RoomNumber, 516); exists {
+			return &CommandResult{
+				Messages: []string{
+					"A wall of thorns already exists here.",
+				},
+			}
+		}
+
+		e.addRoomEffect(player.RoomNumber, RoomEffect{
+			SpellID:   spell.ID,
+			Caster:    player.FirstName,
+			ExpiresAt: time.Now().Add(spell.Duration),
+		})
+
+		result.Messages = []string{
+			formatStatusMsg(
+				spell.StatusMsg,
+				"You",
+				"",
+				true,
+			),
+		}
+
+		result.RoomBroadcast = []string{
+			formatStatusMsg(
+				spell.StatusMsg,
+				casterName,
+				"",
+				false,
+			),
+		}
+
+	case 501, 502: // Call Storm / Disperse Storm
+		return e.castWeatherSpell(player, spell)
 	case 114: // Mystic Key
 		result = e.castMysticKey(player, args)
 
@@ -3748,7 +4014,7 @@ func (e *GameEngine) castUtilitySpell(ctx context.Context, player *Player, spell
 				break
 			}
 
-			target.RemoveStatEffectsBySource(EffectStunned)
+			target.RemoveStatEffect(StunnedEffect)
 			target.Stunned = false
 
 			name := e.playerDisplayName(target)
@@ -3787,18 +4053,11 @@ func (e *GameEngine) castUtilitySpell(ctx context.Context, player *Player, spell
 
 		// MONSTER TARGET
 		if inst != nil && def != nil {
-			e.monsterMgr.mu.Lock()
 
-			if !inst.Stunned {
-				e.monsterMgr.mu.Unlock()
+			if !e.removeMonsterStatEffect(inst.ID, StunnedEffect) {
 				result.Messages = []string{"Nothing happens."}
 				break
 			}
-
-			inst.RemoveStatEffect(StunnedEffect)
-			inst.Stunned = false
-
-			e.monsterMgr.mu.Unlock()
 
 			name := FormatMonsterName(def, e.monAdjs)
 			name = articleFor(name, def.Unique) + name
@@ -3825,7 +4084,6 @@ func (e *GameEngine) castUtilitySpell(ctx context.Context, player *Player, spell
 		}
 
 		result.Messages = []string{"You don't see that here."}
-
 	case 405: // See Hidden
 
 		result.Messages = []string{
@@ -4141,6 +4399,47 @@ func (e *GameEngine) castUtilitySpell(ctx context.Context, player *Player, spell
 			},
 		}
 
+	case 533: // Commune with Nature
+
+		room := e.rooms[player.RoomNumber]
+
+		if room == nil || !isOutdoorTerrain(room.Terrain) {
+			return &CommandResult{
+				Messages: []string{
+					"You are too far removed from nature to commune with its spirits.",
+				},
+			}
+		}
+
+		question := strings.Join(args, " ")
+
+		if question == "" {
+			question = "Seeks knowledge of the surrounding area."
+		}
+
+		reportText := fmt.Sprintf(
+			"[COMMUNE WITH NATURE] %s (room %d, %s): %s",
+			player.FirstName,
+			player.RoomNumber,
+			room.Name,
+			question,
+		)
+
+		e.Events.Publish("report", reportText)
+
+		return &CommandResult{
+			Messages: []string{
+				"You close your eyes and reach out to the spirits of nature.",
+				"You sense that your thoughts have been heard.",
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf("%s closes their eyes and quietly communes with nature.", player.FirstName),
+			},
+			GMBroadcast:    []string{reportText},
+			LogEventType:   "report",
+			LogEventDetail: reportText,
+		}
+
 	default:
 		result.Messages = []string{
 			fmt.Sprintf(
@@ -4151,6 +4450,67 @@ func (e *GameEngine) castUtilitySpell(ctx context.Context, player *Player, spell
 	}
 
 	return result
+}
+
+func (e *GameEngine) getWeatherState(region int) int {
+	e.weatherMu.RLock()
+	defer e.weatherMu.RUnlock()
+
+	return e.RegionWeather[region]
+}
+
+func (e *GameEngine) castWeatherSpell(player *Player, spell *SpellDef) *CommandResult {
+
+	room := e.rooms[player.RoomNumber]
+
+	if room == nil || !isOutdoorTerrain(room.Terrain) {
+		return &CommandResult{
+			Messages: []string{
+				"You must be outdoors to cast this spell.",
+			},
+		}
+	}
+
+	casterName := e.playerDisplayName(player)
+
+	switch spell.ID {
+
+	case 501: // Call Storm
+
+		e.shiftWeather(room.Region, 1)
+
+		return &CommandResult{
+			Messages: []string{
+				"You call upon the forces of nature to summon a storm.",
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf(
+					"%s raises their arms toward the heavens.",
+					casterName,
+				),
+			},
+		}
+
+	case 502: // Disperse Storm
+
+		e.shiftWeather(room.Region, -1)
+
+		return &CommandResult{
+			Messages: []string{
+				"You call upon the forces of nature to calm the skies.",
+			},
+			RoomBroadcast: []string{
+				fmt.Sprintf(
+					"%s makes a sweeping gesture toward the sky.",
+					casterName,
+				),
+			},
+		}
+	}
+
+	return &CommandResult{
+		Messages: []string{"Nothing happens."},
+	}
 }
 
 // spellDmgNoun returns a damage noun for the spell's damage type.
@@ -4186,7 +4546,12 @@ func prepareSpellFamilyEffect(player *Player, spell *SpellDef) {
 			continue
 		}
 
-		// Remove any existing spell in this family.
+		// Preserve the same spell if its duration can stack.
+		if effect.EffectID == spell.ID && spell.MaxDuration > 0 {
+			continue
+		}
+
+		// Remove any incompatible spell in this family.
 		player.ActiveStatEffects = append(
 			player.ActiveStatEffects[:i],
 			player.ActiveStatEffects[i+1:]...,
@@ -4448,4 +4813,73 @@ func (e *GameEngine) applySpellMasteryDamage(player *Player, spell *SpellDef, da
 	// Reconstruction based on the historical description of
 	// approximately 1.5 points/rank. We're choosing +2/rank.
 	return damage + (rank * 2)
+}
+
+func (e *GameEngine) canTeleport(fromRoom, toRoom int) bool {
+	source := e.rooms[fromRoom]
+	dest := e.rooms[toRoom]
+
+	if source == nil || dest == nil {
+		return false
+	}
+
+	if source.Region != dest.Region {
+		return false
+	}
+
+	region := e.regions[source.Region]
+	return region != nil && region.TeleportAllowed
+}
+
+func (e *GameEngine) castTeleportSpell(ctx context.Context, player *Player, spell *SpellDef, args []string) *CommandResult {
+	if len(args) == 0 {
+		return &CommandResult{Messages: []string{
+			"Which marked location?",
+		}}
+	}
+
+	mark, err := strconv.Atoi(args[0])
+	if err != nil || mark < 1 || mark > 10 {
+		return &CommandResult{Messages: []string{
+			"Mark number must be 1-10.",
+		}}
+	}
+
+	destRoom, ok := player.Marks[mark]
+	if !ok {
+		return &CommandResult{Messages: []string{
+			"You have not set that mark.",
+		}}
+	}
+
+	oldRoom := player.RoomNumber
+
+	if !e.canTeleport(oldRoom, destRoom) {
+		return &CommandResult{Messages: []string{
+			"You feel like your entrails just turned inside out, but nothing else happens.",
+		}}
+	}
+
+	player.ResetRoomVars()
+	player.Joined = false
+	player.CombatTarget = nil
+	player.RoomNumber = destRoom
+
+	e.SavePlayer(ctx, player)
+
+	result := e.doLook(player)
+
+	result.Messages = append([]string{
+		"The color and detail of your surroundings swirl together. After a brief moment...",
+	}, result.Messages...)
+
+	result.OldRoom = oldRoom
+	result.OldRoomMsg = []string{
+		fmt.Sprintf("%s vanishes.", player.FirstName),
+	}
+	result.RoomBroadcast = []string{
+		fmt.Sprintf("%s appears.", player.FirstName),
+	}
+
+	return result
 }

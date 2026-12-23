@@ -73,16 +73,12 @@ var weatherTransitions = map[int][][2]int{
 
 // GetWeatherDesc returns a weather description for a given region.
 func (e *GameEngine) GetWeatherDesc(region int) string {
-	if e.RegionWeather == nil {
-		return ""
-	}
-	state, ok := e.RegionWeather[region]
-	if !ok {
-		state = 0
-	}
+	state := e.getWeatherState(region)
+
 	if name, ok := WeatherNames[state]; ok {
 		return name
 	}
+
 	return "Clear"
 }
 
@@ -107,23 +103,25 @@ var weatherRoomDesc = map[int]string{
 // GetRoomWeather returns a weather line for an outdoor room, or "" for indoor.
 func (e *GameEngine) GetRoomWeather(roomNum int) string {
 	room := e.rooms[roomNum]
+
 	if room == nil {
 		return ""
 	}
+
 	if !isOutdoorTerrain(room.Terrain) {
 		return ""
 	}
-	region := room.Region
-	state, ok := e.RegionWeather[region]
-	if !ok {
-		state = 0
-	}
-	if state == 0 { // Sunny — no extra line
+
+	state := e.getWeatherState(room.Region)
+
+	if state == 0 {
 		return ""
 	}
+
 	if desc, ok := weatherRoomDesc[state]; ok {
 		return desc
 	}
+
 	return ""
 }
 
@@ -137,6 +135,47 @@ func isOutdoorTerrain(terrain string) bool {
 	return false
 }
 
+func (e *GameEngine) shiftWeather(region, shift int) {
+	e.weatherMu.Lock()
+	defer e.weatherMu.Unlock()
+
+	if e.RegionWeatherShift == nil {
+		e.RegionWeatherShift = make(map[int]int)
+	}
+
+	e.RegionWeatherShift[region] += shift
+}
+
+func nextForcedWeather(current, shift int) int {
+	if shift > 0 {
+		switch current {
+		case 0, 1, 2, 3, 4, 5:
+			return current + 1
+
+		case 6, 7, 8:
+			return current
+
+		case 9, 10, 11, 12, 13, 14:
+			return 6
+		}
+	}
+
+	if shift < 0 {
+		switch current {
+		case 1, 2, 3, 4, 5, 6, 7, 8:
+			return current - 1
+
+		case 9, 10, 11:
+			return 2
+
+		case 12, 13, 14:
+			return current - 1
+		}
+	}
+
+	return current
+}
+
 func (e *GameEngine) cmdWeather(player *Player) *CommandResult {
 	room := e.rooms[player.RoomNumber]
 
@@ -148,9 +187,10 @@ func (e *GameEngine) cmdWeather(player *Player) *CommandResult {
 		}
 	}
 
-	state := e.RegionWeather[room.Region]
+	state := e.getWeatherState(room.Region)
 
 	desc := weatherRoomDesc[state]
+
 	if desc == "" {
 		desc = "The skies are clear."
 	}
@@ -162,65 +202,112 @@ func (e *GameEngine) cmdWeather(player *Player) *CommandResult {
 
 // advanceWeather randomly transitions weather for all regions and broadcasts changes.
 func (e *GameEngine) advanceWeather() {
+	e.weatherMu.Lock()
+
 	if e.RegionWeather == nil {
+		e.weatherMu.Unlock()
 		return
 	}
 
-	// Collect all regions that have outdoor rooms
 	regionSet := make(map[int]bool)
+
 	for _, room := range e.rooms {
 		if room.Region > 0 {
 			regionSet[room.Region] = true
 		}
 	}
-	// Always include region 0 (default)
+
 	regionSet[0] = true
+
+	// Collect messages to broadcast after releasing the lock.
+	changes := make(map[int]string)
 
 	for region := range regionSet {
 		oldState := e.RegionWeather[region]
-		transitions := weatherTransitions[oldState]
-		if len(transitions) == 0 {
+		newState := oldState
+
+		shift := e.RegionWeatherShift[region]
+
+		// Consume all accumulated magical weather shifts.
+		delete(e.RegionWeatherShift, region)
+
+		if shift != 0 {
+
+			for shift != 0 {
+				nextState := nextForcedWeather(newState, shift)
+
+				if nextState == newState {
+					break
+				}
+
+				newState = nextState
+
+				if shift > 0 {
+					shift--
+				} else {
+					shift++
+				}
+			}
+
+		} else {
+
+			// Normal weighted random weather progression.
+			transitions := weatherTransitions[oldState]
+
+			if len(transitions) == 0 {
+				continue
+			}
+
+			totalWeight := 0
+
+			for _, t := range transitions {
+				totalWeight += t[1]
+			}
+
+			roll := rand.Intn(totalWeight)
+
+			for _, t := range transitions {
+				roll -= t[1]
+
+				if roll < 0 {
+					newState = t[0]
+					break
+				}
+			}
+		}
+
+		if newState == oldState {
 			continue
 		}
 
-		// Weighted random selection
-		totalWeight := 0
-		for _, t := range transitions {
-			totalWeight += t[1]
-		}
-		roll := rand.Intn(totalWeight)
-		newState := oldState
-		for _, t := range transitions {
-			roll -= t[1]
-			if roll < 0 {
-				newState = t[0]
-				break
+		e.RegionWeather[region] = newState
+
+		msg := weatherTransitionMessages[[2]int{
+			oldState, newState,
+		}]
+
+		if msg == "" {
+			if newState == 0 {
+				msg = "The skies clear."
+			} else if desc, ok := weatherRoomDesc[newState]; ok {
+				msg = desc
+			} else {
+				msg = "The weather shifts."
 			}
 		}
 
-		if newState != oldState {
-			e.RegionWeather[region] = newState
+		changes[region] = msg
+	}
 
-			// Find the transition message
-			msg := weatherTransitionMessages[[2]int{oldState, newState}]
-			if msg == "" {
-				// Generic fallback
-				if newState == 0 {
-					msg = "The skies clear."
-				} else if desc, ok := weatherRoomDesc[newState]; ok {
-					msg = desc
-				} else {
-					msg = "The weather shifts."
-				}
-			}
+	e.weatherMu.Unlock()
 
-			// Broadcast to all outdoor rooms in this region
-			if e.localRoomBroadcast != nil {
-				for num, room := range e.rooms {
-					if room.Region == region && isOutdoorTerrain(room.Terrain) {
-						e.localRoomBroadcast(num, []string{msg})
-					}
-				}
+	// Broadcast weather changes outside the lock.
+	if e.localRoomBroadcast != nil {
+		for num, room := range e.rooms {
+			if msg, ok := changes[room.Region]; ok &&
+				isOutdoorTerrain(room.Terrain) {
+
+				e.localRoomBroadcast(num, []string{msg})
 			}
 		}
 	}

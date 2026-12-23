@@ -1746,7 +1746,7 @@ ITEM 9 693
 CALL 33
 *DESCRIPTION_START
 The rocky shore of the vast Inner Sea stretches far to the east and west from this central beach area. To the north, up a winding, rocky trail, are the green, grassy hills of the lowlands. The blue-green waters of the sea gently lap the shore to the south.
-*DESCRIPTION_END ;
+*DESCRIPTION_END 
 EXIT E 531
 EXIT W 526
 EXIT ABOVE 2176

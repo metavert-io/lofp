@@ -113,6 +113,14 @@ func (e *GameEngine) doPreparePsi(player *Player, args []string) *CommandResult 
 		return &CommandResult{Messages: []string{"You have no training in Psionics."}}
 	}
 
+	if player.RoundTimeExpiry.After(time.Now()) {
+		remaining := int(time.Until(player.RoundTimeExpiry).Seconds()) + 1
+		return &CommandResult{
+			Messages: []string{
+				fmt.Sprintf("[Wait %d seconds...]", remaining),
+			},
+		}
+	}
 	// Initialize ActivePsi map if nil
 	if player.ActivePsi == nil {
 		player.ActivePsi = make(map[int]bool)

@@ -1305,10 +1305,7 @@ func (sc *ScriptContext) doDamage(args []string) {
 	damageType := strings.ToUpper(args[0])
 	amount := sc.resolveNumericArg(args[1])
 
-	sc.Player.BodyPoints -= amount
-	if sc.Player.BodyPoints < 0 {
-		sc.Player.BodyPoints = 0
-	}
+	finalDamage := absorbDamage(sc.Player, amount, damageType)
 
 	if len(args) > 2 {
 		text := strings.Join(args[2:], " ")
@@ -1318,7 +1315,20 @@ func (sc *ScriptContext) doDamage(args []string) {
 		sc.RoomMsgs = append(sc.RoomMsgs, text)
 	}
 
-	_ = damageType
+	if finalDamage < amount {
+		sc.Messages = append(
+			sc.Messages,
+			fmt.Sprintf(
+				"You absorb the attack's energy! [%d Energy Absorbed]",
+				amount-finalDamage,
+			),
+		)
+	}
+
+	sc.Player.BodyPoints -= finalDamage
+	if sc.Player.BodyPoints < 0 {
+		sc.Player.BodyPoints = 0
+	}
 }
 
 // doEqual handles EQUAL INTNUMn value — sets a variable on the player.
@@ -2574,6 +2584,11 @@ func (sc *ScriptContext) doSkillCheck(args []string) {
 
 	skillLevel := sc.Player.Skills[skillID]
 
+	// Apply magical climbing bonus.
+	if skillID == 5 {
+		skillLevel += sc.Player.EffectiveStat(ClimbEffect)
+	}
+
 	roll := rand.Intn(100) + 1
 
 	result := roll - 50 + skillLevel*5 + bonus
@@ -2626,19 +2641,20 @@ func (sc *ScriptContext) doDamagePlr(args []string) {
 		return
 	}
 
-	/*amount, err := strconv.Atoi(args[idx])
-	if err != nil {
-		return
-	}
-	idx++  */
-
 	amount := sc.resolveNumericArg(args[idx])
 	idx++
 
 	finalDamage := amount
 
 	if !bodyOnly && damageType != "" {
-		finalDamage = sc.applyPlayerResistance(damageType, amount)
+		finalDamage = absorbDamage(sc.Player, finalDamage, damageType)
+
+		if finalDamage < amount {
+			sc.Messages = append(sc.Messages,
+				fmt.Sprintf("You absorb %d points of energy!", amount-finalDamage))
+		}
+
+		finalDamage = sc.applyPlayerResistance(damageType, finalDamage)
 	}
 
 	if finalDamage < 0 {

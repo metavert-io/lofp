@@ -44,6 +44,13 @@ const (
 	RegenerationEffect
 	WeaponSkillBuff
 	MissileSkillBuff
+	RepelPlantsEffect
+	RepelPlantsAndWebsEffect
+	ElderWolfEffect
+	RideTheLightning
+	ClimbEffect
+	FreeActionEffect
+	FormLockEffect
 )
 
 type EffectSource int
@@ -72,4 +79,5 @@ type StatEffect struct {
 	ExpiresAt time.Time    `bson:"expiresAt,omitempty" json:"expiresAt,omitempty"`
 	Permanent bool         `bson:"permanent,omitempty" json:"permanent,omitempty"`
 	Ticks     int          `bson:"ticks,omitempty" json:"ticks,omitempty"`
+	Absorbed  int          `bson:"absorbed,omitempty" json:"absorbed,omitempty"`
 }

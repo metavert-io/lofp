@@ -1832,7 +1832,7 @@ NAME Poor Quarter
 OUTDOOR_OTHER
 MONSTER_GROUP 2
 DAY_LIGHT
-*DESCRIPTION_START SUMMER
+*DESCRIPTION_START 
 You walk within the eerie shadow of the empty buildings. A broken and rotting wagon wheel lies in the middle of the street amidst a pile of shattered crates and kegs. The hot summer air sweats unsanitary odors which mix with your own persperation in a grimy slick.
 *DESCRIPTION_END
 EXIT NW 284
@@ -1850,7 +1850,7 @@ MONSTER_GROUP 2
 DAY_LIGHT
 CALL 33
 *DESCRIPTION_START
-Boards 4have been nailed across the door of the old Temple of Kaliban, preventing entry. Small particles of wood and sawdust lie at the base of a sawed-off stump. There is a small sign tacked up across the boards.
+Boards have been nailed across the door of the old Temple of Kaliban, preventing entry. Small particles of wood and sawdust lie at the base of a sawed-off stump. There is a small sign tacked up across the boards.
 *DESCRIPTION_END
 EXIT W 288
 EXIT SE 291

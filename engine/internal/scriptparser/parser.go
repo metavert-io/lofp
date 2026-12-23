@@ -638,7 +638,7 @@ func (p *fileParser) parseRoom(fields []string) {
 			if len(fields) >= 2 {
 				room.Region, _ = strconv.Atoi(fields[1])
 			}
-		case "FORGE", "LOOM", "MINEA", "MINEB", "MINEC",
+		case "FORGE", "LOOM", "FLETCHER", "MINEA", "MINEB", "MINEC",
 			"BUY_ARMOR", "BUY_SKINS", "BUY_JEWELRY", "SUBMERGED", "BANK", "HEALER",
 			"MOVEMENT_ASTRAL":
 			room.Modifiers = append(room.Modifiers, cmd)
@@ -807,7 +807,7 @@ func (p *fileParser) parseItem(fields []string) {
 			"PORTAL_UP", "PORTAL_DOWN", "PORTAL_CLIMBUP", "PORTAL_CLIMBDOWN",
 			"PORTAL_OVER", "PORTAL", "PUNCTURE_WEAPON",
 			"RIFLE", "SCROLL", "SHIELD", "SLASH_WEAPON", "STABTHROWN",
-			"THROWN_WEAPON", "TRAP", "TWOHAND_WEAPON", "ORE":
+			"THROWN_WEAPON", "TRAP", "TWOHAND_WEAPON", "ORE", "MATERIAL":
 			item.Type = cmd
 			//Shields are now offhand items, not worn armor. The engine will handle this automatically.
 			// Shields default to WORN_ARMOR if no explicit worn slot
@@ -844,21 +844,6 @@ func (p *fileParser) parseItem(fields []string) {
 			}
 		}
 		p.pos++
-	}
-
-	if item.Number == 692 {
-		fmt.Printf(
-			"DEBUG ITEM 692: nameID=%d type=%s flags=%v scripts=%d source=%s\n",
-			item.NameID,
-			item.Type,
-			item.Flags,
-			len(item.Scripts),
-			item.SourceFile,
-		)
-
-		for i, script := range item.Scripts {
-			fmt.Printf("  SCRIPT %d: %+v\n", i, script)
-		}
 	}
 
 	p.result.Items = append(p.result.Items, item)
