@@ -1832,7 +1832,7 @@ NAME Poor Quarter
 OUTDOOR_OTHER
 MONSTER_GROUP 2
 DAY_LIGHT
-*DESCRIPTION_START SUMMER
+*DESCRIPTION_START 
 You walk within the eerie shadow of the empty buildings. A broken and rotting wagon wheel lies in the middle of the street amidst a pile of shattered crates and kegs. The hot summer air sweats unsanitary odors which mix with your own persperation in a grimy slick.
 *DESCRIPTION_END
 EXIT NW 284
@@ -1859,6 +1859,13 @@ EXIT ABOVE 2152
 ITEM 9 693 ADJ1=10
 
 ITEM 0 68 ADJ1=25 ADJ2=192 VAL2=2605
+
+IFTOUCH 0
+    ECHO OTHERS %N touches the black metal gate...
+    ECHO PLAYER You touch the black metal gate...
+    DAMAGE ELECTRIC 15 %N is struck by an arc of lightning from the gate!
+    CLEARVERB
+ENDIF
 ;
 NUMBER 290
 NAME Poor Quarter
@@ -1908,6 +1915,7 @@ EXIT N 291
 EXIT SW 294
 EXIT ABOVE 2152
 ITEM 9 693 ADJ1=10
+
 
 ;
 NUMBER 294
