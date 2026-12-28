@@ -604,11 +604,12 @@ func (e *GameEngine) projectDamage(player *Player, disc *PsiDiscipline, args []s
 
 	if killed {
 		deathText := def.TextOverrides["TEXD"]
-		deathMsg := fmt.Sprintf("A %s collapses, dead!", name)
 
-		if deathText != "" {
-			deathMsg = fmt.Sprintf("A %s %s", name, deathText)
+		if deathText == "" {
+			deathText = "collapses, dead."
 		}
+
+		deathMsg := fmt.Sprintf("It %s", deathText)
 
 		e.handleMonsterDeath(player, inst, def)
 		player.CombatTarget = nil
@@ -625,8 +626,15 @@ func (e *GameEngine) projectDamage(player *Player, disc *PsiDiscipline, args []s
 		}
 
 		return &CommandResult{
-			Messages:      messages,
-			RoomBroadcast: []string{fmt.Sprintf("%s focuses psychic energy at a %s!", e.playerDisplayName(player), name), deathMsg},
+			Messages: messages,
+			RoomBroadcast: []string{
+				fmt.Sprintf(
+					"%s focuses psychic energy at a %s!",
+					e.playerDisplayName(player),
+					name,
+				),
+				deathMsg,
+			},
 		}
 	}
 

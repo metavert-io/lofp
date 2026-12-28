@@ -47,6 +47,20 @@ func (e *GameEngine) getRoomEffect(roomNum int, spellID int) (RoomEffect, bool) 
 	return RoomEffect{}, false
 }
 
+func (e *GameEngine) dispelRoomEffects(roomNum int) {
+	e.roomEffectMu.Lock()
+
+	now := time.Now()
+
+	for i := range e.roomEffects[roomNum] {
+		e.roomEffects[roomNum][i].ExpiresAt = now
+	}
+
+	e.roomEffectMu.Unlock()
+
+	e.expireRoomEffects()
+}
+
 func (e *GameEngine) roomEffectLookLines(roomNum int) []string {
 	e.roomEffectMu.RLock()
 	defer e.roomEffectMu.RUnlock()

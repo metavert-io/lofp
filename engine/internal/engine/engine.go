@@ -2598,7 +2598,20 @@ func (e *GameEngine) ProcessPeriodicStatEffects(player *Player) []string {
 
 	for _, effect := range player.ActiveStatEffects {
 
-		isDamagingRestraint := effect.Stat == RestrainedEffect && effect.Ticks > 0
+		var dotSpell *SpellDef
+
+		if effect.Source == EffectSourceSpell && effect.Ticks > 0 {
+			spell := FindSpellByID(effect.EffectID)
+
+			if spell != nil &&
+				spell.TickSpeed > 0 &&
+				spell.DmgMax > 0 {
+
+				dotSpell = spell
+			}
+		}
+
+		isDOT := dotSpell != nil
 
 		// Only process periodic effects here.
 		if effect.Source != EffectSourcePoison &&
@@ -2607,7 +2620,7 @@ func (e *GameEngine) ProcessPeriodicStatEffects(player *Player) []string {
 			effect.Stat != FearEffect &&
 			effect.Stat != CharmEffect &&
 			effect.Stat != RegenerationEffect &&
-			!isDamagingRestraint {
+			!isDOT {
 
 			active = append(active, effect)
 			continue
@@ -2620,35 +2633,33 @@ func (e *GameEngine) ProcessPeriodicStatEffects(player *Player) []string {
 		}
 
 		// --------------------------------------------------------
-		// Damaging restraints
+		// Spell Damage Over Time
 		// --------------------------------------------------------
 
-		if isDamagingRestraint {
+		if isDOT {
 
 			if player.Dead {
 				continue
 			}
 
-			spell := FindSpellByID(effect.EffectID)
-			if spell == nil {
-				continue
-			}
+			damage := dotSpell.DmgMin
 
-			damage := spell.DmgMin
-
-			if spell.DmgMax > spell.DmgMin {
+			if dotSpell.DmgMax > dotSpell.DmgMin {
 				damage += rand.Intn(
-					spell.DmgMax - spell.DmgMin + 1,
+					dotSpell.DmgMax - dotSpell.DmgMin + 1,
 				)
 			}
 
-			player.BodyPoints = max(0, player.BodyPoints-damage)
+			player.BodyPoints = max(
+				0,
+				player.BodyPoints-damage,
+			)
 
 			messages = append(
 				messages,
 				fmt.Sprintf(
 					"%s continues to damage you! [%d Damage]",
-					spell.Name,
+					dotSpell.Name,
 					damage,
 				),
 			)
@@ -2656,32 +2667,41 @@ func (e *GameEngine) ProcessPeriodicStatEffects(player *Player) []string {
 			effect.Ticks--
 
 			if effect.Ticks <= 0 {
-				messages = append(
-					messages,
-					"You are no longer restrained.",
+
+				msg := fmt.Sprintf(
+					"The effects of %s fade.",
+					dotSpell.Name,
 				)
+
+				roomMsg := fmt.Sprintf(
+					"The effects of %s fade from %s.",
+					dotSpell.Name,
+					player.FirstName,
+				)
+
+				if effect.Stat == RestrainedEffect {
+					msg = "You are no longer restrained."
+
+					roomMsg = fmt.Sprintf(
+						"%s is no longer restrained.",
+						player.FirstName,
+					)
+				}
+
+				messages = append(messages, msg)
 
 				if e.localRoomBroadcast != nil {
 					e.localRoomBroadcast(
 						player.RoomNumber,
-						[]string{
-							fmt.Sprintf(
-								"%s is no longer restrained.",
-								player.FirstName,
-							),
-						},
+						[]string{roomMsg},
 					)
 				}
 
 				continue
 			}
 
-			interval := spell.Duration
-			if spell.TickSpeed > 0 {
-				interval = spell.TickSpeed
-			}
+			effect.ExpiresAt = now.Add(dotSpell.TickSpeed)
 
-			effect.ExpiresAt = now.Add(interval)
 			active = append(active, effect)
 			continue
 		}
@@ -3248,6 +3268,14 @@ func (e *GameEngine) doMove(ctx context.Context, player *Player, dir string, sne
 		}
 	}
 
+	if _, ok := player.HasStatEffect(RestrainedEffect); ok {
+		return &CommandResult{
+			Messages: []string{
+				"You are restrained and cannot move!",
+			},
+		}
+	}
+
 	if player.CombatTarget != nil {
 		return &CommandResult{
 			Messages: []string{"You are engaged in combat! Try FLEE."},
@@ -3412,6 +3440,18 @@ func (e *GameEngine) doMove(ctx context.Context, player *Player, dir string, sne
 					continue
 				}
 
+				_, restrained := p.HasStatEffect(RestrainedEffect)
+
+				if p.Immobilized || restrained {
+					if e.sendToPlayer != nil {
+						e.sendToPlayer(p.FirstName, []string{
+							"You are unable to follow your group!",
+						})
+					}
+
+					continue
+				}
+
 				p.RoomNumber = destNum
 				p.Submitting = false
 
@@ -3427,6 +3467,11 @@ func (e *GameEngine) doMove(ctx context.Context, player *Player, dir string, sne
 
 	// Commanded creatures following the player move through the portal too
 	e.moveCommandedFollowers(player, oldRoom, destNum)
+
+	// Move each group member's commanded creatures.
+	for _, follower := range movedFollowers {
+		e.moveCommandedFollowers(follower, oldRoom, destNum)
+	}
 
 	// ------------------------------------------------------------
 	// NOW generate the leader's room look.
@@ -5128,26 +5173,17 @@ func (e *GameEngine) doCommandCreature(player *Player, args []string) *CommandRe
 	case "LOOK":
 		roomNum := creature.RoomNumber
 
-		// We're done reading the monster.
 		e.monsterMgr.mu.Unlock()
-
-		// Create a temporary copy of the player located where the creature is.
-		// The real player never moves.
-		observer := *player
-		observer.RoomNumber = roomNum
-
-		look := e.doLook(&observer)
 
 		messages := []string{
 			fmt.Sprintf("Through your %s, you receive a telepathic image:", name),
 		}
 
-		messages = append(messages, look.Messages...)
+		messages = append(messages, e.remoteLook(player, roomNum)...)
 
 		return &CommandResult{
 			Messages: messages,
 		}
-
 	default:
 		e.monsterMgr.mu.Unlock()
 
@@ -5155,6 +5191,15 @@ func (e *GameEngine) doCommandCreature(player *Player, args []string) *CommandRe
 			Messages: []string{"Your creature does not understand that command."},
 		}
 	}
+}
+
+func (e *GameEngine) remoteLook(player *Player, roomNum int) []string {
+	observer := *player
+	observer.RoomNumber = roomNum
+
+	look := e.doLook(&observer)
+
+	return look.Messages
 }
 
 func (e *GameEngine) commandedCreatureLook(player *Player, roomNum int) []string {
@@ -6374,20 +6419,57 @@ func (e *GameEngine) doGoPortal(
 	return result
 }
 
+/*
+	func (e *GameEngine) moveCommandedFollowers(player *Player, oldRoom, newRoom int) {
+		if e.monsterMgr == nil {
+			return
+		}
+
+		var followers []int
+
+		e.monsterMgr.mu.Lock()
+
+		for i := range e.monsterMgr.instances {
+			inst := &e.monsterMgr.instances[i]
+
+			if !inst.Alive ||
+				inst.RoomNumber != oldRoom ||
+				inst.CommanderID != player.FirstName ||
+				inst.Following != player.FirstName {
+				continue
+			}
+
+			followers = append(followers, i)
+		}
+
+		e.monsterMgr.mu.Unlock()
+
+		for _, idx := range followers {
+			e.monsterMgr.MoveMonster(idx, newRoom)
+		}
+	}
+*/
 func (e *GameEngine) moveCommandedFollowers(player *Player, oldRoom, newRoom int) {
+	for _, idx := range e.getCommandedFollowers(player, oldRoom) {
+		e.monsterMgr.MoveMonster(idx, newRoom)
+	}
+}
+
+func (e *GameEngine) getCommandedFollowers(player *Player, roomNum int) []int {
 	if e.monsterMgr == nil {
-		return
+		return nil
 	}
 
 	var followers []int
 
 	e.monsterMgr.mu.Lock()
+	defer e.monsterMgr.mu.Unlock()
 
 	for i := range e.monsterMgr.instances {
 		inst := &e.monsterMgr.instances[i]
 
 		if !inst.Alive ||
-			inst.RoomNumber != oldRoom ||
+			inst.RoomNumber != roomNum ||
 			inst.CommanderID != player.FirstName ||
 			inst.Following != player.FirstName {
 			continue
@@ -6396,11 +6478,7 @@ func (e *GameEngine) moveCommandedFollowers(player *Player, oldRoom, newRoom int
 		followers = append(followers, i)
 	}
 
-	e.monsterMgr.mu.Unlock()
-
-	for _, idx := range followers {
-		e.monsterMgr.MoveMonster(idx, newRoom)
-	}
+	return followers
 }
 
 func (e *GameEngine) doRerollStats(ctx context.Context, player *Player, args []string) *CommandResult {
@@ -9650,24 +9728,36 @@ func (e *GameEngine) doStatus(player *Player) *CommandResult {
 	if player.Organization > 0 {
 		orgName := organizationName(player.Organization)
 		if orgName != "" {
-			msgs = append(msgs, fmt.Sprintf("You are a member of the %s.", orgName))
+			msgs = append(msgs, fmt.Sprintf(
+				"You are a member of the %s.",
+				orgName,
+			))
 		}
 	}
 
 	msgs = append(msgs,
-		fmt.Sprintf("Name: %s   Race: %s   Gender: %s   Level: %d", player.FullName(), player.RaceName(), genderName(player.Gender), player.Level),
-		//fmt.Sprintf("Strength: %d   Agility: %d   Quickness: %d", player.EffectiveStat(StatStrength), player.EffectiveStat(StatAgility), player.EffectiveStat(StatQuickness)),
-		//fmt.Sprintf("Constitution: %d   Perception: %d   Willpower: %d   Empathy: %d", player.EffectiveStat(StatConstitution), player.EffectiveStat(StatPerception), player.EffectiveStat(StatWillpower), player.EffectiveStat(StatEmpathy)),
-		fmt.Sprintf("Strength: %s   Agility: %s   Quickness: %s",
+		fmt.Sprintf(
+			"Name: %s   Race: %s   Gender: %s   Level: %d",
+			player.FullName(),
+			player.RaceName(),
+			genderName(player.Gender),
+			player.Level,
+		),
+
+		fmt.Sprintf(
+			"Strength: %s   Agility: %s   Quickness: %s",
 			formatEffectiveStat(player, StatStrength, player.Strength),
 			formatEffectiveStat(player, StatAgility, player.Agility),
-			formatEffectiveStat(player, StatQuickness, player.Quickness)),
+			formatEffectiveStat(player, StatQuickness, player.Quickness),
+		),
 
-		fmt.Sprintf("Constitution: %s   Perception: %s   Willpower: %s   Empathy: %s",
+		fmt.Sprintf(
+			"Constitution: %s   Perception: %s   Willpower: %s   Empathy: %s",
 			formatEffectiveStat(player, StatConstitution, player.Constitution),
 			formatEffectiveStat(player, StatPerception, player.Perception),
 			formatEffectiveStat(player, StatWillpower, player.Willpower),
-			formatEffectiveStat(player, StatEmpathy, player.Empathy)),
+			formatEffectiveStat(player, StatEmpathy, player.Empathy),
+		),
 	)
 
 	spentBP := playerBPSpent(player)
@@ -9684,9 +9774,11 @@ func (e *GameEngine) doStatus(player *Player) *CommandResult {
 
 	// Attack/Defense modifiers
 	var weaponDef *gameworld.ItemDef
+
 	if player.Wielded != nil {
 		weaponDef = e.items[player.Wielded.Archetype]
 	}
+
 	atkRating := playerAttackRating(player, weaponDef, false)
 	defRating := e.playerDefenseRating(player)
 	stanceLabel := stanceNames[player.Stance]
@@ -9696,7 +9788,7 @@ func (e *GameEngine) doStatus(player *Player) *CommandResult {
 		fmt.Sprintf("Current Defend Modifier: %d", defRating),
 	)
 
-	//Room brightness modifiers
+	// Room brightness modifiers
 	room := e.rooms[player.RoomNumber]
 
 	if visStatus := e.visibilityStatus(player, room); visStatus != "" {
@@ -9707,8 +9799,14 @@ func (e *GameEngine) doStatus(player *Player) *CommandResult {
 	heightFeet := player.Height / 12
 	heightInches := player.Height % 12
 	loadWeight := playerLoadWeight(player, e.items)
+
 	msgs = append(msgs,
-		fmt.Sprintf("Height: %d'%d   Weight: %d lbs", heightFeet, heightInches, player.Weight),
+		fmt.Sprintf(
+			"Height: %d'%d   Weight: %d lbs",
+			heightFeet,
+			heightInches,
+			player.Weight,
+		),
 		fmt.Sprintf("Load: %d lbs", loadWeight),
 	)
 
@@ -9716,12 +9814,32 @@ func (e *GameEngine) doStatus(player *Player) *CommandResult {
 		msgs = append(msgs, "You are currently in wolf form.")
 	}
 
+	// --------------------------------------------------------
 	// Active temporary effects
+	// --------------------------------------------------------
+
 	now := time.Now()
 	activeEffectCount := 0
 
 	for _, effect := range player.ActiveStatEffects {
-		if !effect.Permanent && !effect.ExpiresAt.After(now) {
+
+		var spell *SpellDef
+
+		if effect.Source == EffectSourceSpell {
+			spell = FindSpellByID(effect.EffectID)
+		}
+
+		// Periodic spells use ExpiresAt as the next tick time,
+		// rather than the final expiration time.
+		isPeriodic := spell != nil &&
+			effect.Ticks > 0 &&
+			spell.TickSpeed > 0
+
+		// Do not hide periodic effects when their next tick is due.
+		if !effect.Permanent &&
+			!isPeriodic &&
+			!effect.ExpiresAt.After(now) {
+
 			continue
 		}
 
@@ -9732,32 +9850,46 @@ func (e *GameEngine) doStatus(player *Player) *CommandResult {
 		name := "Unknown Effect"
 
 		switch effect.Source {
+
 		case EffectSourceSpell:
-			if spell := FindSpellByID(effect.EffectID); spell != nil {
+			if spell != nil {
 				name = spell.Name
 			}
+
 		case EffectSourcePotion:
 			name = "Potion Effect"
+
 		case EffectSourcePoison:
 			name = "Poison"
+
 		case EffectSourceDisease:
 			name = "Disease"
+
 		case EffectSourceItem:
 			name = "Item Effect"
+
 		case EffectSourceScript:
 			name = "Scripted Effect"
+
 		case EffectStunned:
 			name = "Stunned"
+
 		case EffectSourceEncumbrance:
 			name = "Encumbered"
+
 		case EffectRestrained:
 			name = "Restrained"
+
 		case EffectUnconscious:
 			name = "Unconscious and dying"
 		}
 
+		// ----------------------------------------------------
 		// Permanent effects
+		// ----------------------------------------------------
+
 		if effect.Permanent {
+
 			if effect.Modifier != 0 {
 				msgs = append(
 					msgs,
@@ -9770,39 +9902,75 @@ func (e *GameEngine) doStatus(player *Player) *CommandResult {
 					),
 				)
 			} else {
-				msgs = append(msgs, fmt.Sprintf("  %s", name))
+				msgs = append(
+					msgs,
+					fmt.Sprintf("  %s", name),
+				)
 			}
 
 			activeEffectCount++
 			continue
 		}
 
-		remaining := time.Until(effect.ExpiresAt)
+		// ----------------------------------------------------
+		// Remaining duration
+		// ----------------------------------------------------
+
+		remaining := effect.ExpiresAt.Sub(now)
+
 		if remaining < 0 {
 			remaining = 0
 		}
 
-		// Numeric stat/status effect
+		tickSuffix := ""
+
+		// Calculate the total remaining duration of a periodic
+		// spell, including all remaining ticks.
+		if isPeriodic {
+
+			remaining += time.Duration(effect.Ticks-1) *
+				spell.TickSpeed
+
+			if effect.Ticks == 1 {
+				tickSuffix = " (1 tick left)"
+			} else {
+				tickSuffix = fmt.Sprintf(
+					" (%d ticks left)",
+					effect.Ticks,
+				)
+			}
+		}
+
+		// ----------------------------------------------------
+		// Numeric stat/status effects
+		// ----------------------------------------------------
+
 		if effect.Modifier != 0 {
+
 			msgs = append(
 				msgs,
 				fmt.Sprintf(
-					"  %s: %s%d %s — %s remaining",
+					"  %s: %s%d %s — %s remaining%s",
 					name,
 					modifierSign(effect.Modifier),
 					effect.Modifier,
 					statName(effect.Stat),
 					formatEffectDuration(remaining),
+					tickSuffix,
 				),
 			)
+
 		} else {
-			// Non-numeric status effect such as Light, Night Vision, Invisibility, etc.
+
+			// Non-numeric status effects such as Light,
+			// Night Vision, Invisibility, Poison, etc.
 			msgs = append(
 				msgs,
 				fmt.Sprintf(
-					"  %s — %s remaining",
+					"  %s — %s remaining%s",
 					name,
 					formatEffectDuration(remaining),
+					tickSuffix,
 				),
 			)
 		}
@@ -9925,6 +10093,10 @@ func statusSuffix(position int, hasEffect func(StatID) bool) string {
 
 	if hasEffect(SlowDebuff) {
 		statuses = append(statuses, "slowed")
+	}
+
+	if hasEffect(PoisonEffect) {
+		statuses = append(statuses, "poisoned")
 	}
 
 	if len(statuses) == 0 {
@@ -11829,6 +12001,50 @@ func (e *GameEngine) doFollow(player *Player, args []string) *CommandResult {
 		Messages:      []string{fmt.Sprintf("You are now following %s.", e.playerDisplayName(found))},
 		RoomBroadcast: []string{fmt.Sprintf("%s is now following %s.", e.playerDisplayName(player), e.playerDisplayName(found))},
 	}
+}
+
+func (e *GameEngine) getGroupMembers(player *Player) []*Player {
+	members := []*Player{player}
+
+	if e.sessions == nil {
+		return members
+	}
+
+	online := e.sessions.OnlinePlayers()
+	leader := player
+
+	// Resolve the group leader if following someone.
+	if player.Following != "" {
+		for _, p := range online {
+			if p.FirstName == player.Following &&
+				p.RoomNumber == player.RoomNumber &&
+				!p.Dead {
+				leader = p
+				break
+			}
+		}
+	}
+
+	if leader != player {
+		members = append(members, leader)
+	}
+
+	// Collect the leader's followers.
+	for _, p := range online {
+		if p == player || p == leader || p.Dead {
+			continue
+		}
+
+		if p.RoomNumber != player.RoomNumber {
+			continue
+		}
+
+		if p.Following == leader.FirstName {
+			members = append(members, p)
+		}
+	}
+
+	return members
 }
 
 // doHold handles the HOLD command (group) — leader adds a member.

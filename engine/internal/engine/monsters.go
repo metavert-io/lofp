@@ -1319,34 +1319,30 @@ func (e *GameEngine) monsterTick(tick int) {
 	}
 }
 
-func (e *GameEngine) processMonsterPeriodicStatEffects(
-	inst *MonsterInstance,
-	def *gameworld.MonsterDef,
-) {
+func (e *GameEngine) processMonsterPeriodicStatEffects(inst *MonsterInstance, def *gameworld.MonsterDef) {
 	now := time.Now()
 
 	for i := len(inst.ActiveStatEffects) - 1; i >= 0; i-- {
 
 		effect := &inst.ActiveStatEffects[i]
 
-		// Only process damaging restraints.
-		if effect.Stat != RestrainedEffect || effect.Ticks <= 0 {
+		// Only process periodic spell effects.
+		if effect.Source != EffectSourceSpell || effect.Ticks <= 0 {
 			continue
 		}
-
-		fmt.Printf(
-			"Periodic effect: ID=%d Ticks=%d Time remaining=%v\n",
-			effect.EffectID,
-			effect.Ticks,
-			effect.ExpiresAt.Sub(now),
-		)
 
 		if effect.ExpiresAt.After(now) {
 			continue
 		}
 
 		spell := FindSpellByID(effect.EffectID)
+
 		if spell == nil {
+			continue
+		}
+
+		// Determine whether this is a damaging periodic spell.
+		if spell.TickSpeed <= 0 || spell.DmgMax <= 0 {
 			continue
 		}
 
@@ -1362,6 +1358,9 @@ func (e *GameEngine) processMonsterPeriodicStatEffects(
 		article := articleFor(name, def.Unique)
 		displayName := capArticle(article) + name
 
+		// Preserve the status type before potentially removing it.
+		stat := effect.Stat
+
 		effect.Ticks--
 
 		finished := effect.Ticks <= 0
@@ -1372,12 +1371,7 @@ func (e *GameEngine) processMonsterPeriodicStatEffects(
 				inst.ActiveStatEffects[i+1:]...,
 			)
 		} else {
-			interval := spell.Duration
-			if spell.TickSpeed > 0 {
-				interval = spell.TickSpeed
-			}
-
-			effect.ExpiresAt = now.Add(interval)
+			effect.ExpiresAt = now.Add(spell.TickSpeed)
 		}
 
 		e.localRoomBroadcast(
@@ -1421,14 +1415,22 @@ func (e *GameEngine) processMonsterPeriodicStatEffects(
 		}
 
 		if finished {
+			msg := fmt.Sprintf(
+				"The effects of %s fade from %s.",
+				spell.Name,
+				article+name,
+			)
+
+			if stat == RestrainedEffect {
+				msg = fmt.Sprintf(
+					"%s is no longer restrained.",
+					displayName,
+				)
+			}
+
 			e.localRoomBroadcast(
 				inst.RoomNumber,
-				[]string{
-					fmt.Sprintf(
-						"%s is no longer restrained.",
-						displayName,
-					),
-				},
+				[]string{msg},
 			)
 		}
 
@@ -1436,7 +1438,6 @@ func (e *GameEngine) processMonsterPeriodicStatEffects(
 		return
 	}
 }
-
 func (e *GameEngine) chooseMonsterSpell(inst *MonsterInstance, def *gameworld.MonsterDef) *SpellDef {
 
 	if inst == nil || def == nil {
@@ -1497,7 +1498,7 @@ func (e *GameEngine) beginMonsterSpell(inst *MonsterInstance, def *gameworld.Mon
 	return fmt.Sprintf("%s incants a spell.", monsterName)
 }
 
-func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.MonsterDef, player *Player, spell *SpellDef) ([]string, []string) {
+func (e *GameEngine) releaseMonsterSpellOnTarget(inst *MonsterInstance, def *gameworld.MonsterDef, player *Player, spell *SpellDef) ([]string, []string) {
 
 	if inst == nil || def == nil || player == nil || spell == nil {
 		return nil, nil
@@ -1510,19 +1511,7 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 	var playerMsgs []string
 	var roomMsgs []string
 
-	// If mana was drained while preparing, the spell cannot be released.
-	if inst.Mana < spell.ManaCost {
-		msg := fmt.Sprintf(
-			"%s's spell fades before it can be released.",
-			monsterName,
-		)
-
-		roomMsgs = append(roomMsgs, msg)
-		return playerMsgs, roomMsgs
-	}
-
-	// Mana is spent on release, even if the casting roll fails.
-	inst.Mana -= spell.ManaCost
+	releaseMsg := def.TextOverrides["TEXL"]
 
 	// ------------------------------------------------------------
 	// DETERMINE TARGET / CAST CHANCE
@@ -1533,37 +1522,30 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 	var castChance int
 
 	if selfCast {
-		// Buff spells are cast by the monster on itself.
-		roomMsgs = append(
-			roomMsgs,
-			fmt.Sprintf(
-				"%s gestures.",
-				monsterName,
-			),
-		)
+		if releaseMsg == "" {
+			roomMsgs = append(
+				roomMsgs,
+				fmt.Sprintf("%s gestures.", monsterName),
+			)
+		}
 
-		// Self-cast buffs are not opposed by the player's
-		// innate magic resistance.
+		// Self-cast buffs are not opposed by magic resistance.
 		castChance = 50 + def.SpellSkill
-	} else {
-		// Offensive/targeted spell.
-		roomMsgs = append(
-			roomMsgs,
-			fmt.Sprintf(
-				"%s gestures at %s.",
-				monsterName,
-				player.FirstName,
-			),
-		)
 
-		// Monster spellcasting is opposed by the target's innate
-		// level-based magic resistance.
-		//
-		// SPELLSKILL is already stored on the 5%-per-level scale.
-		//
-		// Equal skill/level:
-		//   SPELLSKILL 75 vs level 15
-		//   50 + 75 - (15 * 5) = 50%
+	} else {
+		if releaseMsg == "" {
+			roomMsgs = append(
+				roomMsgs,
+				fmt.Sprintf(
+					"%s gestures at %s.",
+					monsterName,
+					player.FirstName,
+				),
+			)
+		}
+
+		// Offensive spells are opposed by the target's
+		// innate level-based magic resistance.
 		magicResistance := player.Level * 5
 
 		for _, effect := range player.ActiveStatEffects {
@@ -1585,6 +1567,10 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 
 	roll := rand.Intn(100) + 1
 
+	// ------------------------------------------------------------
+	// FAILED CAST
+	// ------------------------------------------------------------
+
 	if roll > castChance {
 		failMsg := def.TextOverrides["TEXQ"]
 
@@ -1596,7 +1582,18 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 		}
 
 		roomMsgs = append(roomMsgs, failMsg)
+
 		return playerMsgs, roomMsgs
+	}
+
+	// ------------------------------------------------------------
+	// SUCCESSFUL SPELL RELEASE
+	// ------------------------------------------------------------
+
+	// TEXL replaces generic casting/release messages.
+	// Display it once, regardless of spell type.
+	if releaseMsg != "" {
+		roomMsgs = append(roomMsgs, releaseMsg)
 	}
 
 	// ------------------------------------------------------------
@@ -1621,32 +1618,31 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 				spell.Ticks,
 			)
 
-			releaseMsg := def.TextOverrides["TEXL"]
 			if releaseMsg == "" {
-				releaseMsg = fmt.Sprintf(
-					"%s fades from view.",
-					monsterName,
+				roomMsgs = append(
+					roomMsgs,
+					fmt.Sprintf(
+						"%s fades from view.",
+						monsterName,
+					),
 				)
 			}
-
-			roomMsgs = append(roomMsgs, releaseMsg)
 
 			return playerMsgs, roomMsgs
 		}
 
 		// Generic fallback for monster buff spells that do not
 		// yet have special behavior.
-		releaseMsg := def.TextOverrides["TEXL"]
-
 		if releaseMsg == "" {
-			releaseMsg = fmt.Sprintf(
-				"%s casts %s on itself.",
-				monsterName,
-				spell.Name,
+			roomMsgs = append(
+				roomMsgs,
+				fmt.Sprintf(
+					"%s casts %s on itself.",
+					monsterName,
+					spell.Name,
+				),
 			)
 		}
-
-		roomMsgs = append(roomMsgs, releaseMsg)
 
 		return playerMsgs, roomMsgs
 	}
@@ -1664,20 +1660,103 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 				return ok
 			}) {
 
-			playerMsgs = append(playerMsgs,
-				fmt.Sprintf("Your magical protection repels %s!", spell.Name),
+			playerMsgs = append(
+				playerMsgs,
+				fmt.Sprintf(
+					"Your magical protection repels %s!",
+					spell.Name,
+				),
 			)
 
-			roomMsgs = append(roomMsgs,
-				fmt.Sprintf("%s is unaffected.", player.FirstName),
+			roomMsgs = append(
+				roomMsgs,
+				fmt.Sprintf(
+					"%s is unaffected.",
+					player.FirstName,
+				),
 			)
+
+			return playerMsgs, roomMsgs
+		}
+
+		// --------------------------------------------------------
+		// GENERIC DAMAGE OVER TIME SPELLS
+		// --------------------------------------------------------
+
+		if spell.Ticks > 0 &&
+			spell.TickSpeed > 0 &&
+			spell.DmgMax > 0 {
+
+			// Preserve restraint restrictions.
+			if spell.StatusType == RestrainedEffect {
+				if _, ok := player.HasStatEffect(RestrainedEffect); ok {
+					roomMsgs = append(roomMsgs, "Nothing happens.")
+					return playerMsgs, roomMsgs
+				}
+			}
+
+			player.ApplyStatEffect(
+				spell.ID,
+				EffectSourceSpell,
+				spell.StatusType,
+				spell.DefBonus,
+				spell.TickSpeed,
+				spell.Ticks,
+				0,
+			)
+
+			if spell.StatusMsg != "" {
+				playerMsgs = append(
+					playerMsgs,
+					formatStatusMsg(
+						spell.StatusMsg,
+						monsterName,
+						"you",
+						false,
+					),
+				)
+
+				roomMsgs = append(
+					roomMsgs,
+					formatStatusMsg(
+						spell.StatusMsg,
+						monsterName,
+						player.FirstName,
+						false,
+					),
+				)
+
+			} else if releaseMsg == "" {
+				playerMsgs = append(
+					playerMsgs,
+					fmt.Sprintf(
+						"%s casts %s at you!",
+						monsterName,
+						spell.Name,
+					),
+				)
+
+				roomMsgs = append(
+					roomMsgs,
+					fmt.Sprintf(
+						"%s casts %s at %s!",
+						monsterName,
+						spell.Name,
+						player.FirstName,
+					),
+				)
+			}
 
 			return playerMsgs, roomMsgs
 		}
 
 		switch spell.ID {
 
-		case 127: // Web
+		// --------------------------------------------------------
+		// WEB
+		// --------------------------------------------------------
+
+		case 127:
 			if _, ok := player.HasStatEffect(RestrainedEffect); ok {
 				roomMsgs = append(roomMsgs, "Nothing happens.")
 				return playerMsgs, roomMsgs
@@ -1685,7 +1764,7 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 
 			player.ApplyStatEffect(
 				spell.ID,
-				EffectRestrained,
+				EffectSourceSpell,
 				RestrainedEffect,
 				spell.DefBonus,
 				spell.Duration,
@@ -1693,15 +1772,15 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 				spell.MaxDuration,
 			)
 
-			releaseMsg := def.TextOverrides["TEXL"]
 			if releaseMsg == "" {
-				releaseMsg = fmt.Sprintf(
-					"%s casts Web.",
-					monsterName,
+				roomMsgs = append(
+					roomMsgs,
+					fmt.Sprintf(
+						"%s casts Web.",
+						monsterName,
+					),
 				)
 			}
-
-			roomMsgs = append(roomMsgs, releaseMsg)
 
 			playerMsgs = append(
 				playerMsgs,
@@ -1710,7 +1789,11 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 
 			return playerMsgs, roomMsgs
 
-		case 500: // Plant Snare
+		// --------------------------------------------------------
+		// PLANT SNARE
+		// --------------------------------------------------------
+
+		case 500:
 			if _, ok := player.HasStatEffect(RestrainedEffect); ok {
 				roomMsgs = append(roomMsgs, "Nothing happens.")
 				return playerMsgs, roomMsgs
@@ -1726,15 +1809,15 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 				spell.MaxDuration,
 			)
 
-			releaseMsg := def.TextOverrides["TEXL"]
 			if releaseMsg == "" {
-				releaseMsg = fmt.Sprintf(
-					"%s casts Plant Snare.",
-					monsterName,
+				roomMsgs = append(
+					roomMsgs,
+					fmt.Sprintf(
+						"%s casts Plant Snare.",
+						monsterName,
+					),
 				)
 			}
-
-			roomMsgs = append(roomMsgs, releaseMsg)
 
 			playerMsgs = append(
 				playerMsgs,
@@ -1743,38 +1826,11 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 
 			return playerMsgs, roomMsgs
 
-		case 522: // Insect Swarm
-			if _, ok := player.HasStatEffect(RestrainedEffect); ok {
-				roomMsgs = append(roomMsgs, "Nothing happens.")
-				return playerMsgs, roomMsgs
-			}
+		// --------------------------------------------------------
+		// FEAR
+		// --------------------------------------------------------
 
-			player.ApplyStatEffect(
-				spell.ID,
-				EffectSourceSpell,
-				RestrainedEffect,
-				spell.DefBonus,
-				spell.Duration,
-				spell.Ticks,
-				spell.MaxDuration,
-			)
-
-			roomMsgs = append(
-				roomMsgs,
-				fmt.Sprintf(
-					"A swirling cloud of biting insects engulfs %s!",
-					player.FirstName,
-				),
-			)
-
-			playerMsgs = append(
-				playerMsgs,
-				"A swarm of biting insects engulfs you, holding you fast!",
-			)
-
-			return playerMsgs, roomMsgs
-
-		case 200: // Fear
+		case 200:
 			if _, ok := player.HasStatEffect(FearEffect); ok {
 				roomMsgs = append(roomMsgs, "Nothing happens.")
 				return playerMsgs, roomMsgs
@@ -1790,15 +1846,15 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 				spell.MaxDuration,
 			)
 
-			releaseMsg := def.TextOverrides["TEXL"]
 			if releaseMsg == "" {
-				releaseMsg = fmt.Sprintf(
-					"%s casts Fear.",
-					monsterName,
+				roomMsgs = append(
+					roomMsgs,
+					fmt.Sprintf(
+						"%s casts Fear.",
+						monsterName,
+					),
 				)
 			}
-
-			roomMsgs = append(roomMsgs, releaseMsg)
 
 			playerMsgs = append(
 				playerMsgs,
@@ -1807,7 +1863,11 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 
 			return playerMsgs, roomMsgs
 
-		case 201: // Charm
+		// --------------------------------------------------------
+		// CHARM
+		// --------------------------------------------------------
+
+		case 201:
 			if _, ok := player.HasStatEffect(CharmEffect); ok {
 				roomMsgs = append(roomMsgs, "Nothing happens.")
 				return playerMsgs, roomMsgs
@@ -1833,6 +1893,7 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 						false,
 					),
 				)
+
 			} else {
 				roomMsgs = append(
 					roomMsgs,
@@ -1844,6 +1905,10 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 			}
 
 			return playerMsgs, roomMsgs
+
+		// --------------------------------------------------------
+		// GENERIC DEBUFF
+		// --------------------------------------------------------
 
 		default:
 			if _, ok := player.HasStatEffect(spell.StatusType); ok {
@@ -1902,6 +1967,7 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 		// in place of the player's Empathy bonus.
 		dmg = rand.Intn(spell.DmgMax) + 1
 		dmg += def.SpellSkill / 10
+
 	} else {
 		dmg = spell.DmgMin
 
@@ -1913,6 +1979,10 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 	}
 
 	damageType := strings.ToUpper(spell.DmgType)
+
+	// ------------------------------------------------------------
+	// DAMAGE ABSORPTION
+	// ------------------------------------------------------------
 
 	originalDamage := dmg
 	dmg = absorbDamage(player, dmg, damageType)
@@ -1988,7 +2058,11 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 		}
 
 		if player.RemoveStatEffect(SleepEffect) {
-			playerMsgs = append(playerMsgs, "You Awaken!")
+			playerMsgs = append(
+				playerMsgs,
+				"You Awaken!",
+			)
+
 			player.Sleeping = false
 		}
 	}
@@ -2011,6 +2085,10 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 	if wasConscious && player.BodyPoints < 0 {
 		player.BodyPoints = 0
 	}
+
+	// ------------------------------------------------------------
+	// BODY PART / DAMAGE DESCRIPTION
+	// ------------------------------------------------------------
 
 	bodytype := "HUMAN"
 
@@ -2060,7 +2138,7 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 	)
 
 	// ------------------------------------------------------------
-	// DAMAGE SPELL RELEASE MESSAGE
+	// DAMAGE SPELL EFFECT MESSAGE
 	// ------------------------------------------------------------
 
 	if spell.StatusMsg != "" {
@@ -2073,7 +2151,8 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 				false,
 			),
 		)
-	} else {
+
+	} else if releaseMsg == "" {
 		roomMsgs = append(
 			roomMsgs,
 			fmt.Sprintf(
@@ -2103,7 +2182,8 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 			stunned = effectRoll < 60 ||
 				(effectRoll >= 65 && effectRoll < 70)
 
-			knockedDown = effectRoll >= 60 && effectRoll < 70
+			knockedDown = effectRoll >= 60 &&
+				effectRoll < 70
 		}
 
 		if stunned && !player.Stunned {
@@ -2150,6 +2230,7 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 			)
 		}
 	}
+
 	// ------------------------------------------------------------
 	// PLAYER DEATH
 	// ------------------------------------------------------------
@@ -2162,6 +2243,7 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 				playerMsgs,
 				"The arena's enchantment prevents your death!",
 			)
+
 		} else {
 			deathMsgs := e.handlePlayerDeath(
 				player,
@@ -2182,6 +2264,70 @@ func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.M
 				),
 			)
 		}
+	}
+
+	return playerMsgs, roomMsgs
+}
+
+func (e *GameEngine) releaseMonsterSpell(inst *MonsterInstance, def *gameworld.MonsterDef, player *Player, spell *SpellDef) ([]string, []string) {
+
+	if inst == nil || def == nil || player == nil || spell == nil {
+		return nil, nil
+	}
+
+	name := FormatMonsterName(def, e.monAdjs)
+	monsterName := capArticle(articleFor(name, def.Unique)) + name
+
+	// Check and deduct mana once per cast.
+	if inst.Mana < spell.ManaCost {
+		return nil, []string{
+			fmt.Sprintf("%s's spell fades before it can be released.", monsterName),
+		}
+	}
+
+	inst.Mana -= spell.ManaCost
+
+	// Existing single-target behavior.
+	if spell.Effect != "damage" || spell.MaxTargets <= 1 {
+		return e.releaseMonsterSpellOnTarget(inst, def, player, spell)
+	}
+
+	// Collect eligible players in the room.
+	var targets []*Player
+
+	if e.sessions != nil {
+		for _, p := range e.sessions.OnlinePlayers() {
+			if p.RoomNumber == player.RoomNumber && !p.Dead {
+				targets = append(targets, p)
+			}
+		}
+	}
+
+	// Randomize targets without hitting anyone twice.
+	rand.Shuffle(len(targets), func(i, j int) {
+		targets[i], targets[j] = targets[j], targets[i]
+	})
+
+	if len(targets) > spell.MaxTargets {
+		targets = targets[:spell.MaxTargets]
+	}
+
+	var playerMsgs []string
+	var roomMsgs []string
+
+	for _, target := range targets {
+
+		hitMsgs, broadcastMsgs := e.releaseMonsterSpellOnTarget(
+			inst, def, target, spell,
+		)
+
+		if target == player {
+			playerMsgs = append(playerMsgs, hitMsgs...)
+		} else if len(hitMsgs) > 0 {
+			e.sendToPlayer(target.FirstName, hitMsgs)
+		}
+
+		roomMsgs = append(roomMsgs, broadcastMsgs...)
 	}
 
 	return playerMsgs, roomMsgs
@@ -2374,6 +2520,15 @@ func (m *MonsterInstance) HasStatEffect(stat StatID) bool {
 
 		if effect.Permanent || effect.ExpiresAt.After(now) {
 			return true
+		}
+
+		// Periodic spells remain active until all ticks are consumed.
+		if effect.Source == EffectSourceSpell && effect.Ticks > 0 {
+			if spell := FindSpellByID(effect.EffectID); spell != nil {
+				if spell.TickSpeed > 0 {
+					return true
+				}
+			}
 		}
 	}
 

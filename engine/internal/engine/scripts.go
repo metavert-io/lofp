@@ -2393,11 +2393,15 @@ func (sc *ScriptContext) setVar(name string, val int) {
 		case 5:
 			sc.ItemRef.Val5 = val
 		}
-		itemCopy := *sc.ItemRef
-		sc.Engine.notifyRoomChange(RoomChange{
-			RoomNumber: sc.Room.Number, Type: "item_update",
-			ItemRef: sc.ItemRef.Ref, Item: &itemCopy,
-		})
+		if sc.ItemRef.Ref >= 0 && sc.Room != nil {
+			itemCopy := *sc.ItemRef
+			sc.Engine.notifyRoomChange(RoomChange{
+				RoomNumber: sc.Room.Number,
+				Type:       "item_update",
+				ItemRef:    sc.ItemRef.Ref,
+				Item:       &itemCopy,
+			})
+		}
 		return
 	}
 	if strings.HasPrefix(name, "FLAG") {
@@ -2452,6 +2456,8 @@ func (sc *ScriptContext) setVar(name string, val int) {
 		sc.Player.Gold = val / 100
 		sc.Player.Silver = (val % 100) / 10
 		sc.Player.Copper = val % 10
+	case "SPELLNUM":
+		sc.Player.PreparedSpell = val
 	default:
 		// Check named global variables (DANWATER, TECHSWITCH, etc.)
 		if sc.Engine.namedVarNames[name] {
@@ -3109,30 +3115,46 @@ func (sc *ScriptContext) doSpell(args []string) {
 		return
 	}
 
+	var result *CommandResult
+
 	switch spell.Effect {
 	case "heal":
-		result := sc.Engine.castHealSpell(
+		result = sc.Engine.castHealSpell(
 			sc.Player,
 			spell,
 			nil,
 			false,
 		)
 
-		if result != nil {
-			sc.Messages = append(sc.Messages, result.Messages...)
-			sc.RoomMsgs = append(sc.RoomMsgs, result.RoomBroadcast...)
+	case "utility":
+		switch spell.ID {
+		case 406: // Dispel Invisibility
+			result = sc.Engine.revealRoom(sc.Player, false)
+
+		case 250: // Revelation
+			result = sc.Engine.revealRoom(sc.Player, true)
+
+		default:
+			result = sc.Engine.castUtilitySpell(
+				context.Background(),
+				sc.Player,
+				spell,
+				nil,
+			)
 		}
+
 	default:
-		result := sc.Engine.castStatusSpell(
+		result = sc.Engine.castStatusSpell(
 			sc.Player,
 			spell,
 			nil,
 			false,
 		)
+	}
 
-		if result != nil {
-			sc.Messages = append(sc.Messages, result.Messages...)
-			sc.RoomMsgs = append(sc.RoomMsgs, result.RoomBroadcast...)
-		}
+	if result != nil {
+		sc.Messages = append(sc.Messages, result.Messages...)
+		sc.RoomMsgs = append(sc.RoomMsgs, result.RoomBroadcast...)
+		sc.GMMsgs = append(sc.GMMsgs, result.GMBroadcast...)
 	}
 }

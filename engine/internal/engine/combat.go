@@ -2136,23 +2136,16 @@ func (e *GameEngine) resolvePlayerWeaponAttack(player *Player, inst *MonsterInst
 		}
 
 		if killed {
-			deathText :=
-				def.TextOverrides["TEXD"]
+			deathText := def.TextOverrides["TEXD"]
 
-			if deathText != "" {
-				msgs = append(
-					msgs,
-					fmt.Sprintf(
-						" It %s",
-						deathText,
-					),
-				)
-			} else {
-				msgs = append(
-					msgs,
-					" It collapses, dead.",
-				)
+			if deathText == "" {
+				deathText = "collapses, dead."
 			}
+
+			msgs = append(
+				msgs,
+				fmt.Sprintf("It %s", deathText),
+			)
 
 			e.handleMonsterDeath(
 				player,
@@ -2183,19 +2176,13 @@ func (e *GameEngine) resolvePlayerWeaponAttack(player *Player, inst *MonsterInst
 		broadcastMsg += "."
 
 		if killed {
-			deathText :=
-				def.TextOverrides["TEXD"]
+			deathText := def.TextOverrides["TEXD"]
 
-			if deathText != "" {
-				broadcastMsg +=
-					fmt.Sprintf(
-						" It %s",
-						deathText,
-					)
-			} else {
-				broadcastMsg +=
-					" It collapses, dead."
+			if deathText == "" {
+				deathText = "collapses, dead."
 			}
+
+			broadcastMsg += fmt.Sprintf(" It %s", deathText)
 		}
 
 		result.RoomBroadcast =
@@ -2527,7 +2514,13 @@ func (e *GameEngine) monsterAttackPlayer(inst *MonsterInstance, def *gameworld.M
 				roomMsgs = append(roomMsgs, guardMsg)
 
 				if e.sendToPlayer != nil {
-					e.sendToPlayer(player.FirstName, []string{guardMsg})
+					e.sendToPlayer(player.FirstName, []string{
+						fmt.Sprintf(
+							"%s steps forward in your defense!",
+							guard.FirstName,
+						),
+					})
+
 					e.sendToPlayer(guard.FirstName, []string{guardMsg})
 				}
 

@@ -51,6 +51,8 @@ const (
 	ClimbEffect
 	FreeActionEffect
 	FormLockEffect
+	DamageOverTimeEffect
+	PoisonEffect
 )
 
 type EffectSource int
