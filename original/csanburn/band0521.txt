@@ -527,7 +527,6 @@ the Crimson Band (worn)
 > open sat
 What are you referring to?  Please be more specific.
 > stat
-
 You are a master of the Crimson Band.
 Level: 37
 Build Points to date: 397
@@ -539,6 +538,7 @@ Age:       37     Height:       5'1    Weight:    167    Load: 125
 
 Current Attack Modifier: 16 [Moderate]
 Current Defend Modifier: 236
+
 
 Body Points: 196/231
 Mana: 40/40

@@ -283,17 +283,16 @@ func elementalImmunityType(dmgType string) int {
 	}
 }
 
-// recalcBuildPoints recalculates a player's build points and level from their XP.
-// Build points are earned incrementally: each BP costs XP/BP at the player's current level.
+// / recalcBuildPoints recalculates a player's build points and level from their XP.
+// Build points are earned incrementally at the player's current level.
 func recalcBuildPoints(player *Player) (leveledUp bool) {
-	// Calculate total BP earned from total XP
 	xpRemaining := player.Experience
-	bp := 30 // starting build points (matches CreateNewPlayer)
+	bp := 30
 	lvl := 1
 
 	for {
 		rate := getXPPerBP(lvl)
-		targetBP := buildPointsForLevel(lvl + 1) // BP needed for next level
+		targetBP := buildPointsForLevel(lvl + 1)
 		bpToNextLevel := targetBP - bp
 		xpForNextLevel := bpToNextLevel * rate
 
@@ -302,22 +301,22 @@ func recalcBuildPoints(player *Player) (leveledUp bool) {
 			bp = targetBP
 			lvl++
 		} else {
-			// Partial progress within current level
 			if rate > 0 {
 				bp += xpRemaining / rate
 			}
 			break
 		}
 
-		if lvl > 200 { // safety cap
+		if lvl > 200 {
 			break
 		}
 	}
 
 	oldLevel := player.Level
-	// BuildPoints = total earned BP minus BP spent on skills
+
 	spent := playerBPSpent(player)
 	player.BuildPoints = bp - spent
+
 	if player.BuildPoints < 0 {
 		player.BuildPoints = 0
 	}
@@ -325,19 +324,92 @@ func recalcBuildPoints(player *Player) (leveledUp bool) {
 	// Add permanent gains for any missing levels.
 	if lvl > oldLevel {
 		for level := oldLevel + 1; level <= lvl; level++ {
-			player.MaxBodyPoints += player.Constitution / 10
+
+			// Body Points: natural ceiling plus Endurance.
+			bodyGain := (player.Constitution + 9) / 10
+			bodyCap := maxBodyCap(player)
+
+			if player.MaxBodyPoints < bodyCap {
+				player.MaxBodyPoints = min(
+					player.MaxBodyPoints+bodyGain,
+					bodyCap,
+				)
+			}
+
 			player.BodyPoints = player.MaxBodyPoints
-			player.MaxFatigue += player.Constitution / 15
+
+			// Fatigue.
+			fatigueGain := (player.Constitution + 14) / 15
+			fatigueCap := maxFatigueCap(player)
+
+			if player.MaxFatigue < fatigueCap {
+				player.MaxFatigue = min(
+					player.MaxFatigue+fatigueGain,
+					fatigueCap,
+				)
+			}
+
 			player.Fatigue = player.MaxFatigue
-			player.MaxMana += (player.Willpower + player.Empathy) / 15
+
+			// Mana: cumulative level and Empathy.
+			player.MaxMana = level * player.Empathy / 33
 			player.Mana = player.MaxMana
-			player.MaxPsi += player.Willpower / 10
+
+			// Psi: cumulative level and Willpower.
+			player.MaxPsi = level * player.Willpower / 33
 			player.Psi = player.MaxPsi
 		}
 	}
+
 	player.Level = lvl
 
 	return player.Level > oldLevel
+}
+
+func maxBodyCap(player *Player) int {
+	return player.Constitution*2 + player.Skills[11]*4
+}
+
+func maxFatigueCap(player *Player) int {
+	return player.Constitution*14/10 + player.Willpower/2
+}
+
+func recalcDerivedStats(player *Player) {
+	level := max(1, player.Level)
+	levelsGained := level - 1
+
+	con := player.Constitution
+	wil := player.Willpower
+	emp := player.Empathy
+	endurance := player.Skills[11]
+
+	// Natural Body Points plus additive Endurance.
+	bodyStart := 20 + con/2
+	bodyGain := (con + 9) / 10
+
+	player.MaxBodyPoints = min(
+		bodyStart+levelsGained*bodyGain,
+		con*2,
+	) + endurance*4
+
+	// Fatigue.
+	fatigueStart := 20 + con/3
+	fatigueGain := (con + 14) / 15
+
+	player.MaxFatigue = min(
+		fatigueStart+levelsGained*fatigueGain,
+		maxFatigueCap(player),
+	)
+
+	// Mana and Psi.
+	player.MaxMana = level * emp / 33
+	player.MaxPsi = level * wil / 33
+
+	// Clamp current values to the new maximums.
+	player.BodyPoints = min(player.BodyPoints, player.MaxBodyPoints)
+	player.Fatigue = min(player.Fatigue, player.MaxFatigue)
+	player.Mana = min(player.Mana, player.MaxMana)
+	player.Psi = min(player.Psi, player.MaxPsi)
 }
 
 // xpForNextBP returns the XP cost for the player's next build point.
@@ -4303,27 +4375,26 @@ func (e *GameEngine) monsterCombatTick(inst *MonsterInstance, def *gameworld.Mon
 	// MONSTER -> MONSTER
 	// ------------------------------------------------------------
 
-	if inst.TargetMonsterID > 0 {
+	if inst.TargetMonsterID >= 0 {
 		targetIdx := e.monsterMgr.indexOfID(inst.TargetMonsterID)
 
 		if targetIdx < 0 {
-			inst.TargetMonsterID = 0
+			inst.TargetMonsterID = -1
 			return
 		}
 
 		target := &e.monsterMgr.instances[targetIdx]
 
 		if !target.Alive || target.RoomNumber != inst.RoomNumber {
-			inst.TargetMonsterID = 0
+			inst.TargetMonsterID = -1
 			return
 		}
 
 		targetDef := e.monsters[target.DefNumber]
 		if targetDef == nil {
-			inst.TargetMonsterID = 0
+			inst.TargetMonsterID = -1
 			return
 		}
-
 		e.monsterAttackMonster(
 			inst,
 			def,
@@ -4773,6 +4844,26 @@ func (e *GameEngine) monsterAttackMonster(attacker *MonsterInstance, attackerDef
 		hitLabel = "Excellent Hit!"
 	}
 
+	// Check magical weapon requirements.
+	if attackerDef.WeaponPlus < targetDef.MagicWeapon {
+		if e.localRoomBroadcast != nil {
+			e.localRoomBroadcast(
+				attacker.RoomNumber,
+				[]string{
+					fmt.Sprintf(
+						"%s%s strikes %s%s, but its weapon has no effect.",
+						capAttackerArticle,
+						attackerName,
+						targetArticle,
+						targetName,
+					),
+				},
+			)
+		}
+
+		return
+	}
+
 	dmg := monsterDamage(attackerDef)
 
 	// Monster armor is already a percentage value in the existing
@@ -4876,7 +4967,7 @@ func (e *GameEngine) monsterAttackMonster(attacker *MonsterInstance, attackerDef
 			}
 		}
 		// Attacker is finished with this target.
-		attacker.TargetMonsterID = 0
+		attacker.TargetMonsterID = -1
 
 		msg += fmt.Sprintf(
 			" %s%s slays %s%s.",

@@ -53,6 +53,8 @@ const (
 	FormLockEffect
 	DamageOverTimeEffect
 	PoisonEffect
+	SpeakWithDead
+	DominationEffect
 )
 
 type EffectSource int

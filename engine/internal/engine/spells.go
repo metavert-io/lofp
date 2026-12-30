@@ -95,6 +95,8 @@ func init() {
 		{ID: 202, Name: "Enchantment I", School: "Enchantment", Level: 4, ManaCost: 10, CastTime: 1, Effect: "enchant", Family: "enchant", Trait: "ENCHANTMENT_I", Duration: 21 * 24 * time.Hour, StatusMsg: "A soft glow surrounds %s and then sinks into it."},
 		{ID: 203, Name: "Enchantment II", School: "Enchantment", Level: 15, ManaCost: 20, CastTime: 1, Effect: "enchant", Family: "enchant", Component: "spider eye", Trait: "ENCHANTMENT_II", Duration: 14 * 24 * time.Hour, StatusMsg: "A brilliant blue glow envelops %s and appears to fuse into its very substance."},
 		{ID: 204, Name: "Enchantment III", School: "Enchantment", Level: 30, ManaCost: 30, CastTime: 1, Effect: "enchant", Family: "enchant", Component: "imp toe", Trait: "ENCHANTMENT_III", Duration: 7 * 24 * time.Hour, StatusMsg: "An intense violet glow envelops %s and sinks into its very substance."},
+		{ID: 205, Name: "Command", School: "Enchantment", Level: 6, CastTime: 3, Effect: "utility", DefBonus: 50, Duration: 1 * time.Minute, StatusType: DominationEffect},
+		{ID: 206, Name: "Domination I", School: "Enchantment", Level: 12, CastTime: 3, Effect: "utility", DefBonus: 150, Duration: 10 * time.Minute, StatusType: DominationEffect},
 		{ID: 207, Name: "Strength I", School: "Enchantment", Level: 4, ManaCost: 6, CastTime: 3, Effect: "buff", DefBonus: 10, Duration: 30 * time.Minute, MaxDuration: 28 * time.Hour, Family: "strength", StatusType: StatStrength},
 		{ID: 208, Name: "Strength II", School: "Enchantment", Level: 8, ManaCost: 10, CastTime: 3, Effect: "buff", DefBonus: 20, Duration: 45 * time.Minute, MaxDuration: 28 * time.Hour, Family: "strength", StatusType: StatStrength},
 		{ID: 209, Name: "Strength III", School: "Enchantment", Level: 16, ManaCost: 18, CastTime: 3, Effect: "buff", DefBonus: 30, Duration: 60 * time.Minute, MaxDuration: 28 * time.Hour, Family: "strength", StatusType: StatStrength},
@@ -102,6 +104,7 @@ func init() {
 		{ID: 211, Name: "Slow", School: "Enchantment", Level: 5, ManaCost: 8, CastTime: 3, Effect: "debuff", Duration: 4 * time.Minute, Family: "slow", StatusType: SlowDebuff, StatusMsg: "{target} movements become sluggish."},
 		{ID: 212, Name: "Mass Invisibility", School: "Enchantment", Level: 25, ManaCost: 30, CastTime: 4, Effect: "buff", Duration: 45 * time.Minute, Family: "invisibility", StatusType: InvisibilityEffect, StatusMsg: "{target} [fade,fades] from sight."},
 		{ID: 213, Name: "Bend Space I", School: "Enchantment", Level: 17, ManaCost: 20, CastTime: 3, Effect: "utility"},
+		{ID: 214, Name: "Domination II", School: "Enchantment", Level: 24, CastTime: 4, Effect: "utility", DefBonus: 400, Duration: 20 * time.Minute, StatusType: DominationEffect},
 		{ID: 215, Name: "Scry", School: "Enchantment", Level: 10, CastTime: 3, Effect: "utility", StatusMsg: "You have a vision..."},
 		{ID: 216, Name: "Slumber I", School: "Enchantment", Level: 2, ManaCost: 4, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, Family: "slumber", StatusType: SleepEffect, StatusMsg: "{target} [fall,falls] into a deep slumber."},
 		{ID: 217, Name: "Slumber II", School: "Enchantment", Level: 6, ManaCost: 8, CastTime: 3, Effect: "debuff", Duration: 2 * time.Minute, Family: "slumber", StatusType: SleepEffect, StatusMsg: "{target} [fall,falls] into a deep slumber."},
@@ -118,9 +121,7 @@ func init() {
 		{ID: 234, Name: "Spell Shield", School: "Enchantment", Level: 13, ManaCost: 15, CastTime: 3, Effect: "defense", Family: "armor", StatusType: MagicResistance, DefBonus: 25, Duration: 45 * time.Minute, MaxDuration: 12 * time.Hour, StatusMsg: "An antimagical field emanates from {target}."},
 		{ID: 235, Name: "Cloak Mind", School: "Enchantment", Level: 22, ManaCost: 25, CastTime: 3, Effect: "defense", DefBonus: 25, Duration: 45 * time.Minute, MaxDuration: 12 * time.Hour, StatusType: PsiResistance, StatusMsg: "A shimmering aura of mental protection surrounds {target}."},
 		{ID: 250, Name: "Revelation", School: "Enchantment", Level: 35, CastTime: 3, Effect: "utility"},
-		// TODO: 205 - Command (Level 6)
-		// TODO: 206 - Domination I (Level 12)
-		// TODO: 214 - Domination II (Level 24)
+
 		// TODO: 215 - Scry (Level 10)
 		// TODO: 223 - Open Astral Gate
 		// TODO: 227 - Imprisonment Rune (Level 13)
@@ -146,7 +147,12 @@ func init() {
 		{ID: 301, Name: "Turn Undead I", School: "Necromancy", Level: 2, ManaCost: 4, CastTime: 3, Effect: "damage", DmgMin: 3, DmgMax: 8, DmgType: "undead", Duration: 30 * time.Second, StatusMsg: "{target} [is,are] overcome with fear!"},
 		{ID: 302, Name: "Turn Undead II", School: "Necromancy", Level: 8, ManaCost: 10, CastTime: 3, Effect: "damage", DmgMin: 6, DmgMax: 15, DmgType: "undead", Duration: 30 * time.Second, StatusMsg: "{target} [is,are] overcome with fear!"},
 		{ID: 304, Name: "Turn Undead III", School: "Necromancy", Level: 16, ManaCost: 22, CastTime: 3, Effect: "damage", DmgMin: 10, DmgMax: 25, DmgType: "undead", Duration: 30 * time.Second, StatusMsg: "{target} [is,are] overcome with fear!"},
-		{ID: 311, Name: "Speak With Dead", School: "Necromancy", Level: 3, ManaCost: 5, CastTime: 3, Effect: "utility", Duration: 10 * time.Minute, StatusMsg: "An otherworldly chime rings from {target}."},
+		{ID: 306, Name: "Animate Skeleton", Effect: "summon", School: "Necromancy", Level: 6, CastTime: 3},
+		{ID: 307, Name: "Animate Zombie", Effect: "summon", School: "Necromancy", Level: 10, CastTime: 3},
+		{ID: 308, Name: "Control Undead I", School: "Necromancy", Level: 7, CastTime: 3, Effect: "utility", DefBonus: 3, Duration: 5 * time.Minute},
+		{ID: 309, Name: "Control Undead II", School: "Necromancy", Level: 13, CastTime: 3, Effect: "utility", DefBonus: 2, Duration: 10 * time.Minute},
+		{ID: 310, Name: "Control Undead III", School: "Necromancy", Level: 21, CastTime: 4, Effect: "utility", DefBonus: 1, Duration: 20 * time.Minute},
+		{ID: 311, Name: "Speak With Dead", School: "Necromancy", Level: 3, ManaCost: 5, CastTime: 3, Effect: "buff", Duration: 10 * time.Minute, StatusType: SpeakWithDead, StatusMsg: "An otherworldly chime rings from {target}."},
 		{ID: 312, Name: "Wail of the Banshee", School: "Necromancy", Level: 20, ManaCost: 30, MaxTargets: 5, CastTime: 4, Effect: "damage", DmgMin: 15, DmgMax: 35, DmgType: "nervous"},
 		{ID: 313, Name: "Body Destruction I", School: "Necromancy", Level: 1, ManaCost: 1, MaxTargets: 9, CastTime: 3, Effect: "damage", DmgMin: 3, DmgMax: 10, DmgType: "necrotic", StatusMsg: "{caster} [send,sends] a pulse of dark energy through the flesh of {target}."},
 		{ID: 314, Name: "Body Destruction II", School: "Necromancy", Level: 5, ManaCost: 5, CastTime: 3, Effect: "damage", DmgMin: 6, DmgMax: 20, DmgType: "necrotic", StatusMsg: "{caster} [unleash,unleashes] a surge of necromantic energy that withers the flesh of {target}!"},
@@ -159,6 +165,7 @@ func init() {
 		{ID: 334, Name: "Invigoration I", School: "Necromancy", Level: 2, ManaCost: 4, CastTime: 3, Effect: "heal", HealMin: 3, HealMax: 10, StatusType: StatFatigue},
 		{ID: 335, Name: "Invigoration II", School: "Necromancy", Level: 9, ManaCost: 10, CastTime: 3, Effect: "heal", HealMin: 8, HealMax: 25, StatusType: StatFatigue},
 		// Invigoration III isnt here i dont think it exists in the game
+		{ID: 336, Name: "Wight Animation", School: "Necromancy", Level: 17, CastTime: 3, Effect: "summon", Component: "wight dust"},
 		{ID: 337, Name: "Reconstruction", School: "Necromancy", Level: 4, ManaCost: 4, CastTime: 3, Effect: "heal", HealMin: 5, HealMax: 20, StatusType: StatBodyPoint, StatusMsg: "Dark necromantic energy courses through {target}, restoring decayed flesh and mending fractured bones."},
 		{ID: 338, Name: "Unstun", School: "Necromancy", Level: 9, ManaCost: 9, CastTime: 2, Effect: "utility", StatusMsg: "{target} [shake,shakes] off the effects of the stun and [regain,regains] composure."},
 		{ID: 339, Name: "Destroy Undead I", School: "Necromancy", Level: 3, ManaCost: 5, CastTime: 3, Effect: "damage", DmgMin: 8, DmgMax: 20, DmgType: "undead"},
@@ -169,15 +176,11 @@ func init() {
 		{ID: 347, Name: "Divine Blessing", School: "Necromancy", Level: 10, ManaCost: 12, DefBonus: 3, CastTime: 3, Effect: "buff", Duration: 60 * time.Minute, Family: "weapon_skill", StatusType: WeaponSkillBuff, StatusMsg: "{target} [feel,feels] divinely guided in the art of combat."},
 		// TODO: Scale Rorin's Fire damage by religious rank and target alignment.
 		// Implement religion-specific spell acquisition and monster-specific immunity.
+		{ID: 353, Name: "Summon Spectral Warrior", School: "Necromancy", Level: 32, CastTime: 4, Effect: "summon", Component: "diamond"},
 		{ID: 354, Name: "Rorin's Fire", School: "Necromancy", Level: 17, ManaCost: 22, CastTime: 3, Effect: "damage", DmgMin: 15, DmgMax: 40, DmgType: "heat", StatusMsg: "A wave of red and orange flames erupts from {caster}'s hand and encircles {target}, hissing and constricting like a snake!"},
 		{ID: 355, Name: "Summon Greater Wight", School: "Necromancy", Level: 17, ManaCost: 35, CastTime: 5, Effect: "summon", Component: "wight dust"},
 		// TODO: 305 - Breath of Life (Level 14)
-		// TODO: 306 - Animate Skeleton (Level 6)
-		// TODO: 307 - Animate Zombie (Level 10)
-		// TODO: 308 - Control Undead I (Level 7)
-		// TODO: 309 - Control Undead II (Level 13)
-		// TODO: 310 - Control Undead III (Level 21)
-		// TODO: 311 - Speak With Dead (Level 3)
+
 		// TODO: 320 - Contagion (Level 23)
 		// TODO: 322 - Symbol of Death (Level 25)
 		// TODO: 327 - Improve Constitution
@@ -187,7 +190,7 @@ func init() {
 		// TODO: 331 - Improve Perception
 		// TODO: 332 - Improve Empathy
 		// TODO: 333 - Improve Willpower
-		// TODO: 336 - Wight Animation (Level 17)
+
 		// TODO: 342 - Staunch Flow
 		// TODO: 344 - Disruption
 		// TODO: 346 - Malthesia's Life Drain
@@ -196,7 +199,7 @@ func init() {
 		// TODO: 350 - Call of Grave
 		// TODO: 351 - Wither Limb (Level 24)
 		// TODO: 352 - Raise Undead (Level 23)
-		// TODO: 353 - Summon Spectral Warrior (Level 32)
+
 		// TODO: 355 - Damnthing's Song (Conflicting ID)
 		// TODO: 356 - Bald-Headed Freak
 	}
@@ -978,10 +981,8 @@ func (e *GameEngine) doCastSpell(ctx context.Context, player *Player, args []str
 	}
 	spectacularSuccess := castRoll == 1
 
-	// Normal failure.
+	// Normal failure. No additional roundtime.
 	if castRoll > castChance && !player.IsGM {
-		rtSec := e.SetRoundTime(player, 2)
-
 		return &CommandResult{
 			Messages: withReveal([]string{
 				fmt.Sprintf(
@@ -989,7 +990,6 @@ func (e *GameEngine) doCastSpell(ctx context.Context, player *Player, args []str
 					castChance,
 					castRoll,
 				),
-				fmt.Sprintf("[Round: %d sec]", rtSec),
 			}),
 			RoomBroadcast: []string{
 				fmt.Sprintf(
@@ -1112,7 +1112,7 @@ func (e *GameEngine) doCastSpell(ctx context.Context, player *Player, args []str
 	// If casting broke invisibility, that message comes first.
 	result.Messages = withReveal(result.Messages)
 
-	e.SetRoundTime(player, e.spellCastTime(player, spell))
+	//e.SetRoundTime(player, e.spellCastTime(player, spell))
 
 	e.SavePlayer(ctx, player)
 
@@ -1522,6 +1522,52 @@ func (e *GameEngine) castSummonSpell(player *Player, spell *SpellDef, args []str
 
 	case 355: // Summon Greater Wight
 		return e.summonCreature(player, 53)
+	case 306, 307: // Animate Skeleton / Animate Zombie
+		for _, corpse := range e.monsterMgr.AllMonstersInRoom(player.RoomNumber) {
+			if corpse.Alive {
+				continue
+			}
+
+			def := e.monsters[corpse.DefNumber]
+			if def == nil || def.Discorporate || def.BodyType != "HUMAN" {
+				continue
+			}
+
+			e.monsterMgr.RemoveMonster(corpse.ID)
+
+			// Darken the caster's aura.
+			player.Alignment -= spell.Level
+
+			if spell.ID == 306 {
+				return e.summonCreature(player, 1)
+			}
+
+			return e.summonCreature(player, 2)
+		}
+
+		return &CommandResult{
+			Messages: []string{"There is no suitable corpse here."},
+		}
+	case 336: // Wight Animation
+		if player.Alignment > -100 {
+			return &CommandResult{
+				Messages: []string{
+					"Your aura is not dark enough to summon a greater wight.",
+				},
+			}
+		}
+
+		return e.summonCreature(player, 53)
+	case 353: // Summon Spectral Warrior
+		if player.Alignment < 100 {
+			return &CommandResult{
+				Messages: []string{
+					"Your aura is not pure enough to summon a spectral warrior.",
+				},
+			}
+		}
+
+		return e.summonCreature(player, 130)
 
 	default:
 		return &CommandResult{
@@ -4104,7 +4150,8 @@ func (e *GameEngine) castUtilitySpell(ctx context.Context, player *Player, spell
 	switch spell.ID {
 	case 215: // Scry
 		return e.castScrySpell(player, spell, args)
-
+	case 205, 206, 214, 308, 309, 310:
+		return e.castDominationSpell(player, spell, inst, def)
 	case 213, 222, 531: // Bend Space I  II / Tree Door
 		if spell.ID == 531 && !e.roomHasNoun(player.RoomNumber, "tree", "trees") {
 			return &CommandResult{Messages: []string{
@@ -4738,6 +4785,169 @@ func spellDmgNoun(dmgType string) string {
 		return "strike"
 	default:
 		return "blast"
+	}
+}
+
+func (e *GameEngine) castDominationSpell(player *Player, spell *SpellDef, inst *MonsterInstance, def *gameworld.MonsterDef) *CommandResult {
+
+	if inst == nil || def == nil || e.monsterMgr == nil {
+		return &CommandResult{
+			Messages: []string{"You don't see your target here."},
+		}
+	}
+
+	// Resolve the actual monster instance, not the lookup copy.
+	monsterID := inst.ID
+
+	e.monsterMgr.mu.Lock()
+	defer e.monsterMgr.mu.Unlock()
+
+	// Only one dominated creature per player.
+	// Includes Command, Domination and Control Undead.
+	for i := range e.monsterMgr.instances {
+		creature := &e.monsterMgr.instances[i]
+
+		if creature.Alive &&
+			strings.EqualFold(creature.CommanderID, player.FirstName) &&
+			creature.HasStatEffect(DominationEffect) {
+
+			return &CommandResult{
+				Messages: []string{
+					"You already have a creature under your domination.",
+				},
+			}
+		}
+	}
+
+	inst = nil
+
+	for i := range e.monsterMgr.instances {
+		candidate := &e.monsterMgr.instances[i]
+
+		if candidate.ID == monsterID &&
+			candidate.Alive &&
+			candidate.RoomNumber == player.RoomNumber {
+
+			inst = candidate
+			break
+		}
+	}
+
+	if inst == nil {
+		return &CommandResult{
+			Messages: []string{"You don't see your target here."},
+		}
+	}
+
+	// Reject creatures already under someone's control.
+	if inst.CommanderID != "" {
+		return &CommandResult{
+			Messages: []string{"That creature is already under control."},
+		}
+	}
+
+	// ------------------------------------------------------------
+	// RESISTANCE
+	// ------------------------------------------------------------
+
+	controlUndead := spell.ID >= 308 && spell.ID <= 310
+	undeadClass := def.Immunities[gameworld.ImmunityUndead]
+
+	if controlUndead {
+
+		// Control Undead is based on undead classification,
+		// not remaining Body Points.
+		//
+		// 0 = Not undead
+		// 1 = Greater undead
+		// 2 = Intermediate undead
+		// 3 = Lesser undead
+		//
+		// Control Undead I   requires 3
+		// Control Undead II  requires 2 or higher
+		// Control Undead III requires 1 or higher
+
+		if undeadClass == 0 || undeadClass < spell.DefBonus {
+			return &CommandResult{
+				Messages: []string{"Nothing happens."},
+			}
+		}
+
+	} else {
+
+		// Command and Domination cannot affect undead.
+		if undeadClass != 0 {
+			return &CommandResult{
+				Messages: []string{"Nothing happens."},
+			}
+		}
+
+		// Reject creatures explicitly immune to life magic.
+		if immunity, exists := def.Immunities[gameworld.ImmunityLife]; exists && immunity == 0 {
+			return &CommandResult{
+				Messages: []string{"Nothing happens."},
+			}
+		}
+
+		// Living creatures resist based on remaining Body Points.
+		if inst.CurrentHP > spell.DefBonus {
+			return &CommandResult{
+				Messages: []string{"Nothing happens."},
+			}
+		}
+	}
+
+	// ------------------------------------------------------------
+	// ESTABLISH CONTROL
+	// ------------------------------------------------------------
+
+	inst.CommanderID = player.FirstName
+	inst.ControlType = "SUMMONED"
+	inst.Guarding = ""
+	inst.Following = player.FirstName
+
+	// Clear existing combat targets.
+	inst.Target = ""
+	inst.TargetMonsterID = -1
+
+	// Apply the timed domination effect.
+	inst.ApplyStatEffect(
+		spell.ID,
+		EffectSourceSpell,
+		DominationEffect,
+		0,
+		spell.Duration,
+		0,
+	)
+
+	// Disengage the caster from the dominated creature.
+	if player.CombatTarget != nil &&
+		player.CombatTarget.IsMonster &&
+		player.CombatTarget.MonsterID == inst.ID {
+
+		player.CombatTarget = nil
+		player.Joined = false
+	}
+
+	name := FormatMonsterName(def, e.monAdjs)
+	article := articleFor(name, def.Unique)
+
+	return &CommandResult{
+		Messages: []string{
+			fmt.Sprintf(
+				"%s%s falls under your control.",
+				capArticle(article),
+				name,
+			),
+		},
+		RoomBroadcast: []string{
+			fmt.Sprintf(
+				"%s%s falls under the control of %s.",
+				capArticle(article),
+				name,
+				e.playerDisplayName(player),
+			),
+		},
 	}
 }
 

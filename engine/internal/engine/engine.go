@@ -885,14 +885,29 @@ func (e *GameEngine) executeCommand(ctx context.Context, player *Player, input s
 		}
 	}
 
-	// Dead players can only DEPART, LOOK, WHO, QUIT, EXP, STATUS, HEALTH
+	// Dead players have limited commands.
+	// Speak with Dead allows temporary speech.
 	if player.Dead {
 		verb := strings.ToUpper(strings.Fields(input)[0])
+
+		_, canSpeak := player.HasStatEffect(SpeakWithDead)
+
+		isSpeech := strings.HasPrefix(input, "'") ||
+			strings.HasPrefix(input, "\"")
+
 		switch verb {
-		case "DEPART", "LOOK", "WHO", "QUIT", "EXP", "EXPERIENCE", "STATUS", "HEALTH", "HELP":
-			// allowed — fall through to normal processing
+		case "DEPART", "LOOK", "WHO", "QUIT", "EXP",
+			"EXPERIENCE", "STATUS", "HEALTH", "HELP":
+			// Allowed while dead.
+
 		default:
-			return &CommandResult{Messages: []string{"You are dead and can't do much of anything. Type DEPART to allow Eternity, Inc. to retrieve you."}}
+			if !canSpeak || !isSpeech {
+				return &CommandResult{
+					Messages: []string{
+						"You are dead and can't do much of anything. Type DEPART to allow Eternity, Inc. to retrieve you.",
+					},
+				}
+			}
 		}
 	}
 
@@ -5146,6 +5161,16 @@ func (e *GameEngine) doCommandCreature(player *Player, args []string) *CommandRe
 		}
 
 	case "BEGONE":
+		if creature.HasStatEffect(DominationEffect) {
+			e.monsterMgr.mu.Unlock()
+
+			return &CommandResult{
+				Messages: []string{
+					"You cannot banish a dominated creature.",
+				},
+			}
+		}
+
 		if creature.ControlType != "SUMMONED" {
 			e.monsterMgr.mu.Unlock()
 
@@ -6419,36 +6444,6 @@ func (e *GameEngine) doGoPortal(
 	return result
 }
 
-/*
-	func (e *GameEngine) moveCommandedFollowers(player *Player, oldRoom, newRoom int) {
-		if e.monsterMgr == nil {
-			return
-		}
-
-		var followers []int
-
-		e.monsterMgr.mu.Lock()
-
-		for i := range e.monsterMgr.instances {
-			inst := &e.monsterMgr.instances[i]
-
-			if !inst.Alive ||
-				inst.RoomNumber != oldRoom ||
-				inst.CommanderID != player.FirstName ||
-				inst.Following != player.FirstName {
-				continue
-			}
-
-			followers = append(followers, i)
-		}
-
-		e.monsterMgr.mu.Unlock()
-
-		for _, idx := range followers {
-			e.monsterMgr.MoveMonster(idx, newRoom)
-		}
-	}
-*/
 func (e *GameEngine) moveCommandedFollowers(player *Player, oldRoom, newRoom int) {
 	for _, idx := range e.getCommandedFollowers(player, oldRoom) {
 		e.monsterMgr.MoveMonster(idx, newRoom)
@@ -6483,10 +6478,10 @@ func (e *GameEngine) getCommandedFollowers(player *Player, roomNum int) []int {
 
 func (e *GameEngine) doRerollStats(ctx context.Context, player *Player, args []string) *CommandResult {
 
-	if player.Level >= 2 {
+	if player.Level >= 20 {
 		return &CommandResult{
 			Messages: []string{
-				"You may only reroll your attributes while you are level 1.",
+				"You may only reroll your attributes before reaching level 20.",
 			},
 			PlayerState: player,
 		}
@@ -6540,6 +6535,7 @@ func (e *GameEngine) doRerollStats(ctx context.Context, player *Player, args []s
 		}
 
 	case "STATS CONFIRM":
+
 		if player.PendingStatReroll == nil {
 			return &CommandResult{
 				Messages: []string{
@@ -6559,24 +6555,15 @@ func (e *GameEngine) doRerollStats(ctx context.Context, player *Player, args []s
 		player.Willpower = stats.Willpower
 		player.Empathy = stats.Empathy
 
-		// Recalculate derived stats using the same formulas
-		// as character creation.
-		bodyPts := 20 + player.Constitution/2
-		fatigue := 20 + (player.Constitution+player.Strength)/3
-		mana := player.Empathy / 2
-		psi := player.Willpower / 2
+		// Recalculate resource maximums based on current
+		// level, new attributes and existing Endurance.
+		recalcDerivedStats(player)
 
-		player.BodyPoints = bodyPts
-		player.MaxBodyPoints = bodyPts
-
-		player.Fatigue = fatigue
-		player.MaxFatigue = fatigue
-
-		player.Mana = mana
-		player.MaxMana = mana
-
-		player.Psi = psi
-		player.MaxPsi = psi
+		// Replenish resources after accepting new attributes.
+		player.BodyPoints = player.MaxBodyPoints
+		player.Fatigue = player.MaxFatigue
+		player.Mana = player.MaxMana
+		player.Psi = player.MaxPsi
 
 		player.PendingStatReroll = nil
 
@@ -10098,7 +10085,9 @@ func statusSuffix(position int, hasEffect func(StatID) bool) string {
 	if hasEffect(PoisonEffect) {
 		statuses = append(statuses, "poisoned")
 	}
-
+	if hasEffect(DominationEffect) {
+		statuses = append(statuses, "dominated")
+	}
 	if len(statuses) == 0 {
 		return ""
 	}
@@ -15280,10 +15269,16 @@ func (e *GameEngine) CreateNewPlayer(ctx context.Context, firstName, lastName st
 	wil := stats.Willpower
 	emp := stats.Empathy
 
-	bodyPts := 20 + con/2
-	fatigue := 20 + (con+str)/3
-	mana := emp / 2
-	psi := wil / 2
+	//old character creation code....  we're making it closer to play logs
+	//bodyPts := 20 + con/2
+	//fatigue := 20 + (con+str)/3
+	//mana := emp / 2
+	//psi := wil / 2
+
+	bodyPts := min(20+con/2, con*2)
+	fatigue := min(20+con/3, con*14/10+wil/2)
+	mana := emp / 33
+	psi := wil / 33
 
 	// Race-based height/weight ranges: [minHeight, maxHeight, minWeight, maxWeight]
 	// Heights in inches, weights in lbs. Based on original GM manual.
@@ -15417,6 +15412,12 @@ func (e *GameEngine) LoadPlayer(ctx context.Context, firstName, lastName string)
 		}
 		e.SavePlayer(ctx, &player)
 	}
+
+	// Recalculate derived stats using the current progression rules.
+	recalcDerivedStats(&player)
+
+	// Persist the recalculated stats and any height/weight backfill.
+	e.SavePlayer(ctx, &player)
 
 	return &player, nil
 }

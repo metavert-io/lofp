@@ -915,6 +915,27 @@ func (e *GameEngine) monsterTick(tick int) {
 
 			switch effect.Stat {
 
+			case DominationEffect:
+				if !inst.HasStatEffect(DominationEffect) {
+					inst.CommanderID = ""
+					inst.ControlType = ""
+					inst.Following = ""
+					inst.Guarding = ""
+					inst.Target = ""
+					inst.TargetMonsterID = -1
+
+					e.localRoomBroadcast(
+						inst.RoomNumber,
+						[]string{
+							fmt.Sprintf(
+								"%s%s shakes its head and breaks free of magical domination!",
+								capArticle(article),
+								name,
+							),
+						},
+					)
+				}
+
 			case StunnedEffect:
 				if !inst.HasStatEffect(StunnedEffect) {
 					inst.Stunned = false
