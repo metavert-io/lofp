@@ -81,6 +81,9 @@ type Player struct {
 	Willpower    int `bson:"willpower" json:"willpower"`
 	Empathy      int `bson:"empathy" json:"empathy"`
 
+	//stat training
+	StatTraining map[string]int `bson:"statTraining,omitempty" json:"statTraining,omitempty"`
+
 	// Derived
 	BodyPoints    int `bson:"bodyPoints" json:"bodyPoints"`
 	MaxBodyPoints int `bson:"maxBodyPoints" json:"maxBodyPoints"`

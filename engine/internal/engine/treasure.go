@@ -475,8 +475,9 @@ func (e *GameEngine) randomPotionDrop(treasureLevel int) *gameworld.RoomItem {
 			continue
 		}
 
-		// Don't generate potions for spells that don't exist.
-		if FindSpellByID(recipe.spellID) == nil {
+		// Don't generate potions for missing or internal spells.
+		spell := FindSpellByID(recipe.spellID)
+		if spell == nil || spell.School == "SPECIAL" {
 			continue
 		}
 
@@ -810,10 +811,15 @@ func (e *GameEngine) randomScrollDrop(treasureLevel int) *gameworld.RoomItem {
 
 	var candidates []SpellDef
 	for _, sp := range spellRegistry {
+		if sp.School == "SPECIAL" {
+			continue
+		}
+
 		if sp.Level <= maxSpellLevel && sp.Effect != "" {
 			candidates = append(candidates, sp)
 		}
 	}
+
 	if len(candidates) == 0 {
 		return nil
 	}

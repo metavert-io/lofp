@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"math"
 	"math/rand"
 	"regexp"
 	"sort"
@@ -10148,6 +10149,65 @@ func (e *GameEngine) playerDisplayName(p *Player) string {
 	return p.FirstName
 }
 
+func statTrainingPoints(pool int) int {
+	if pool <= 0 {
+		return 0
+	}
+
+	return int((math.Sqrt(8*float64(pool)+1) - 1) / 2)
+}
+
+func (e *GameEngine) addStatTraining(player *Player, stat string) int {
+	if player.StatTraining == nil {
+		player.StatTraining = make(map[string]int)
+	}
+
+	oldPool := player.StatTraining[stat]
+	newPool := oldPool + 1
+
+	player.StatTraining[stat] = newPool
+
+	return statTrainingPoints(newPool) - statTrainingPoints(oldPool)
+}
+
+func (e *GameEngine) improveStat(player *Player, spellID int) string {
+	var stat *int
+	var key string
+	var name string
+
+	switch spellID {
+	case 327:
+		stat, key, name = &player.Constitution, "CON", "constitution"
+	case 328:
+		stat, key, name = &player.Agility, "AGI", "agility"
+	case 329:
+		stat, key, name = &player.Strength, "STR", "strength"
+	case 330:
+		stat, key, name = &player.Quickness, "QUI", "quickness"
+	case 331:
+		stat, key, name = &player.Perception, "PER", "perception"
+	case 332:
+		stat, key, name = &player.Empathy, "EMP", "empathy"
+	case 333:
+		stat, key, name = &player.Willpower, "WIL", "willpower"
+	default:
+		return ""
+	}
+
+	if *stat >= 135 {
+		return fmt.Sprintf("Your %s cannot be improved any further.", name)
+	}
+
+	gain := e.addStatTraining(player, key)
+
+	if gain > 0 {
+		*stat += gain
+		return fmt.Sprintf("Your %s has permanently increased by %d!", name, gain)
+	}
+
+	return fmt.Sprintf("You feel a subtle improvement in your %s.", name)
+}
+
 func (e *GameEngine) doHealth(player *Player) *CommandResult {
 	healthPct := float64(player.BodyPoints) / float64(player.MaxBodyPoints) * 100
 	var healthDesc string
@@ -12556,7 +12616,9 @@ func (e *GameEngine) doEat(ctx context.Context, player *Player, args []string) *
 	}
 
 	if len(args) == 0 {
-		return &CommandResult{Messages: []string{"Eat what?"}}
+		return &CommandResult{
+			Messages: []string{"Eat what?"},
+		}
 	}
 
 	target := strings.ToLower(strings.Join(args, " "))
@@ -12569,9 +12631,11 @@ func (e *GameEngine) doEat(ctx context.Context, player *Player, args []string) *
 		ii := &player.Inventory[i]
 
 		itemDef := e.items[ii.Archetype]
-		if itemDef == nil || itemDef.Type != "FOOD" {
+		if itemDef == nil {
 			continue
 		}
+
+		isFood := itemDef.Type == "FOOD"
 
 		name := e.getItemNounName(itemDef)
 
@@ -12596,9 +12660,8 @@ func (e *GameEngine) doEat(ctx context.Context, player *Player, args []string) *
 			ii.Adj3,
 		)
 
-		// FOOD Parameter1 is the starting bite count.
-		// Scripted foods need ITEMVAL2 populated before IFPREVERB.
-		if ii.Val2 == 0 && itemDef.Parameter1 > 0 {
+		// Initialize bite count for normal FOOD items only.
+		if isFood && ii.Val2 == 0 && itemDef.Parameter1 > 0 {
 			ii.Val2 = itemDef.Parameter1
 		}
 
@@ -12623,7 +12686,8 @@ func (e *GameEngine) doEat(ctx context.Context, player *Player, args []string) *
 			itemDef,
 		)
 
-		// PREVERB runs before normal eating and may CLEARVERB.
+		// Allow EAT scripts on any item type.
+		// This includes scripted SKIN items such as livers.
 		preSC := e.RunPreverbScripts(
 			player,
 			room,
@@ -12631,13 +12695,6 @@ func (e *GameEngine) doEat(ctx context.Context, player *Player, args []string) *
 			&tempRI,
 			itemDef,
 		)
-
-		// Persist changes made before the normal action.
-		ii.Val1 = tempRI.Val1
-		ii.Val2 = tempRI.Val2
-		ii.Val3 = tempRI.Val3
-		ii.Val4 = tempRI.Val4
-		ii.Val5 = tempRI.Val5
 
 		var messages []string
 		var roomMessages []string
@@ -12652,7 +12709,29 @@ func (e *GameEngine) doEat(ctx context.Context, player *Player, args []string) *
 		gmMessages = append(gmMessages, preSC.GMMsgs...)
 
 		// Script completely handled EAT.
+		// The script may have removed the inventory item.
 		if preSC.Blocked {
+			e.SavePlayer(ctx, player)
+
+			return &CommandResult{
+				Messages:      messages,
+				RoomBroadcast: roomMessages,
+				GMBroadcast:   gmMessages,
+				PlayerState:   player,
+			}
+		}
+
+		// Persist changes made before the normal action.
+		ii.Val1 = tempRI.Val1
+		ii.Val2 = tempRI.Val2
+		ii.Val3 = tempRI.Val3
+		ii.Val4 = tempRI.Val4
+		ii.Val5 = tempRI.Val5
+
+		// Non-FOOD items can only be eaten through scripts.
+		if !isFood {
+			messages = append(messages, "You can't eat that.")
+
 			e.SavePlayer(ctx, player)
 
 			return &CommandResult{
@@ -12679,6 +12758,19 @@ func (e *GameEngine) doEat(ctx context.Context, player *Player, args []string) *
 				messages,
 				fmt.Sprintf("You finish eating %s.", fullName),
 			)
+
+			// Activate attribute improvement spells stored in ITEMVAL3
+			// when the food is completely consumed.
+			if tempRI.Val3 > 0 {
+				spell := FindSpellByID(tempRI.Val3)
+
+				if spell != nil && spell.Effect == "improve_stat" {
+					msg := e.improveStat(player, spell.ID)
+					if msg != "" {
+						messages = append(messages, msg)
+					}
+				}
+			}
 
 			// IFVERB still gets the temporary item context.
 			postSC := e.RunVerbScripts(
@@ -12719,7 +12811,7 @@ func (e *GameEngine) doEat(ctx context.Context, player *Player, args []string) *
 			roomMessages = append(roomMessages, postSC.RoomMsgs...)
 			gmMessages = append(gmMessages, postSC.GMMsgs...)
 
-			// Persist any ITEMVAL changes made by IFVERB.
+			// Persist ITEMVAL changes made by IFVERB.
 			ii.Val1 = tempRI.Val1
 			ii.Val2 = tempRI.Val2
 			ii.Val3 = tempRI.Val3
@@ -12729,7 +12821,11 @@ func (e *GameEngine) doEat(ctx context.Context, player *Player, args []string) *
 
 		roomMessages = append(
 			roomMessages,
-			fmt.Sprintf("%s eats %s.", e.playerDisplayName(player), fullName),
+			fmt.Sprintf(
+				"%s eats %s.",
+				e.playerDisplayName(player),
+				fullName,
+			),
 		)
 
 		e.SavePlayer(ctx, player)

@@ -3125,6 +3125,16 @@ func (sc *ScriptContext) doSpell(args []string) {
 			nil,
 			false,
 		)
+	case "improve_stat":
+		if sc.Player == nil {
+			return
+		}
+
+		msg := sc.Engine.improveStat(sc.Player, spell.ID)
+		if msg != "" {
+			sc.Messages = append(sc.Messages, msg)
+		}
+		return
 
 	case "utility":
 		switch spell.ID {

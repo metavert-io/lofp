@@ -269,11 +269,25 @@ func init() {
 		// TODO: 538 - Scion of Earthsoul
 	}
 
+	// ==================================================
+	// SPECIAL — Internal attribute improvement spells
+	// ==================================================
+	// Druidic (500-538)
+	special := []SpellDef{
+		{ID: 327, Name: "Improve Constitution", School: "SPECIAL", Level: 0, Effect: "improve_stat"},
+		{ID: 328, Name: "Improve Agility", School: "SPECIAL", Level: 0, Effect: "improve_stat"},
+		{ID: 329, Name: "Improve Strength", School: "SPECIAL", Level: 0, Effect: "improve_stat"},
+		{ID: 330, Name: "Improve Quickness", School: "SPECIAL", Level: 0, Effect: "improve_stat"},
+		{ID: 331, Name: "Improve Perception", School: "SPECIAL", Level: 0, Effect: "improve_stat"},
+		{ID: 332, Name: "Improve Empathy", School: "SPECIAL", Level: 0, Effect: "improve_stat"},
+		{ID: 333, Name: "Improve Willpower", School: "SPECIAL", Level: 0, Effect: "improve_stat"},
+	}
 	spellRegistry = append(spellRegistry, conj...)
 	spellRegistry = append(spellRegistry, ench...)
 	spellRegistry = append(spellRegistry, necro...)
 	spellRegistry = append(spellRegistry, gen...)
 	spellRegistry = append(spellRegistry, druid...)
+	spellRegistry = append(spellRegistry, special...)
 }
 
 // FindSpellByID returns a spell by its numeric ID.
@@ -359,7 +373,7 @@ func (e *GameEngine) doLearn(ctx context.Context, player *Player, args []string)
 		}
 
 		spell := FindSpellByID(spellNum)
-		if spell == nil {
+		if spell == nil || spell.School == "SPECIAL" {
 			return &CommandResult{Messages: []string{"The scroll's magic is beyond comprehension."}}
 		}
 
@@ -492,6 +506,11 @@ func (e *GameEngine) doPrepareSpell(player *Player, args []string) *CommandResul
 		return &CommandResult{Messages: []string{"You don't know that spell."}}
 	}
 
+	// SPECIAL spells are restricted to scripts and GMs.
+	if spell.School == "SPECIAL" && !player.IsGM {
+		return &CommandResult{Messages: []string{"You don't know that spell."}}
+	}
+
 	if !player.KnownSpells[spell.ID] && !player.IsGM {
 		return &CommandResult{
 			Messages: []string{
@@ -500,13 +519,15 @@ func (e *GameEngine) doPrepareSpell(player *Player, args []string) *CommandResul
 		}
 	}
 
-	if player.Mana < spell.ManaCost {
+	manaCost := e.spellManaCost(player, spell)
+
+	if player.Mana < manaCost {
 		return &CommandResult{
 			Messages: []string{
 				fmt.Sprintf(
 					"You don't have enough mana. (%s costs %d, you have %d)",
 					spell.Name,
-					spell.ManaCost,
+					manaCost,
 					player.Mana,
 				),
 			},
@@ -792,7 +813,7 @@ func (e *GameEngine) doCastSpell(ctx context.Context, player *Player, args []str
 		spellName := strings.Join(args, " ")
 		spell := FindSpellByName(spellName)
 
-		if spell == nil {
+		if spell == nil || (spell.School == "SPECIAL" && !player.IsGM) {
 			return &CommandResult{
 				Messages: withReveal([]string{
 					fmt.Sprintf(
@@ -818,7 +839,7 @@ func (e *GameEngine) doCastSpell(ctx context.Context, player *Player, args []str
 	}
 
 	spell := FindSpellByID(player.PreparedSpell)
-	if spell == nil {
+	if spell == nil || (spell.School == "SPECIAL" && !player.IsGM) {
 		player.PreparedSpell = 0
 
 		return &CommandResult{
@@ -1086,6 +1107,15 @@ func (e *GameEngine) doCastSpell(ctx context.Context, player *Player, args []str
 			args,
 		)
 
+	case "improve_stat":
+		if player == nil {
+			break
+		}
+
+		msg := e.improveStat(player, spell.ID)
+		if msg != "" {
+			result.Messages = append(result.Messages, msg)
+		}
 	default:
 		result.Messages = []string{
 			fmt.Sprintf(
