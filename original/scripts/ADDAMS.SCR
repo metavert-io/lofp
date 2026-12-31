@@ -71,12 +71,8 @@ IFVERB LISTEN -1
 	ENDIF
 ENDIF
 IFVERB JUMP -1
-	IFVAR FLAG1 = 0
-		ECHO PLAYER Do you really want to jump to your death.
-		ECHO OTHERS %N looks as if %s wants to jump.
-		EQUAL FLAG1 1
-	ENDIF
-	IFVAR FLAG1 = 1
+
+IFVAR FLAG1 = 1
 		ECHO PLAYER You jump off!
 		ECHO OTHERS %N jumps off!
 		MOVE 620
@@ -87,6 +83,13 @@ IFVERB JUMP -1
 		DAMAGEPLR CRUSH WHATANASS3 %N hits the ground with a thud.
 		AFFECT 621
 	ENDIF
+
+	IFVAR FLAG1 = 0
+		ECHO PLAYER Do you really want to jump to your death.
+		ECHO OTHERS %N looks as if %s wants to jump.
+		EQUAL FLAG1 1
+	ENDIF
+	
 ENDIF
 
 ; 3715-3717
@@ -749,8 +752,8 @@ ITEM 2 345 ; painting2
 
 *DESCRIPTION_START ITEM EXAM 2
 A man sits on the floor of a darkened room, his arms wrapped around
-his folded knees. His head is beant back and he is howling in
-despair. Behind him tank hold peculiar fish. A green recliner is the
+his folded knees. His head is bent back and he is howling in
+despair. Behind him a tank holds peculiar fish. A green recliner is the
 only decoration. The title at the bottem simply read "After Quest
 Tech". The painting leaves you slightly disturbed.
 *DESCRIPTION_END
